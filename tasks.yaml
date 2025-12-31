@@ -1,0 +1,52 @@
+# benchmark/tasks.yaml
+defaults:
+  mode: raw_qa
+  image_root: /run/determined/NAS1/public/lixinyuan/interleaved-co3d  # 若各 task 不同，可在 task 覆盖
+tasks:
+  # camera pose new
+  - name: camera_pose
+    test_files:
+      - /run/determined/NAS1/public/lixinyuan/interleaved-co3d/data/stage_2/camera_pose_new/test/test_1.jsonl
+      - /run/determined/NAS1/public/lixinyuan/interleaved-co3d/data/stage_2/camera_pose_new/test/test_2.jsonl
+    image_root: /run/determined/NAS1/public/lixinyuan/interleaved-co3d
+    eval_type: choice           # 当前样本是选项题
+    question_field: question
+    gt_field: gt_answer
+
+  # view synthesis
+  - name: view_synthesis
+    test_files:
+      - /run/determined/NAS1/public/lixinyuan/interleaved-co3d/data/stage_2/view_synthesis/test/test_1.jsonl
+    image_root: /run/determined/NAS1/public/lixinyuan/interleaved-co3d
+    eval_type: choice           # 当前样本是选项题
+    question_field: question
+    gt_field: gt_answer
+
+  # point matching
+  - name: point_matching
+    test_files:
+      - /run/determined/NAS1/public/lixinyuan/interleaved-co3d/data/stage_2/point_matching/test/test_1.jsonl
+    image_root: /run/determined/NAS1/public/lixinyuan/interleaved-co3d
+    eval_type: choice           # 当前样本是选项题
+    question_field: question
+    gt_field: gt_answer
+
+  # depth estimation
+  - name: depth_estimation
+    test_files:
+      - /run/determined/NAS1/public/lixinyuan/interleaved-co3d/data/stage_2/depth_estimation/test/test_1.jsonl
+    image_root: /run/determined/NAS1/public/lixinyuan/interleaved-co3d
+    eval_type: choice           # 当前样本是选项题
+    question_field: question
+    gt_field: gt_answer
+
+  # identity matching
+  - name: identity_matching
+    test_files:
+      - /run/determined/NAS1/public/lixinyuan/interleaved-co3d/data/stage_2/identity_matching/test/test_1.jsonl
+      - /run/determined/NAS1/public/lixinyuan/interleaved-co3d/data/stage_2/identity_matching/test/test_2.jsonl
+      - /run/determined/NAS1/public/lixinyuan/interleaved-co3d/data/stage_2/identity_matching/test/test_3.jsonl
+    image_root: /run/determined/NAS1/public/lixinyuan/interleaved-co3d
+    eval_type: choice           # 当前样本是选项题
+    question_field: question
+    gt_field: gt_answer
