@@ -121,8 +121,11 @@ def evaluate_outputs(
             # 官方脚本期望：
             # - `assistant`：模型输出文本；
             # - `answer`：ground-truth（坐标掩码 / 多选标签）。
-            rec["assistant"] = item.get("answer", "")
-            rec["answer"] = item["gt_answer"]
+            ans = item.get("answer", "")
+            # 官方提取脚本假定 assistant/answer 为字符串，防止 None 等类型导致报错
+            rec["assistant"] = "" if ans is None else str(ans)
+            gt = item["gt_answer"]
+            rec["answer"] = "" if gt is None else str(gt)
 
             if "idx" not in rec:
                 rec["idx"] = idx_counter

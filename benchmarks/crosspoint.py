@@ -102,8 +102,10 @@ def evaluate_outputs(
             if "gt_answer" not in item:
                 continue
             rec = dict(item)
-            rec["assistant"] = item.get("answer", "")
-            rec["answer"] = item["gt_answer"]
+            ans = item.get("answer", "")
+            rec["assistant"] = "" if ans is None else str(ans)
+            gt = item["gt_answer"]
+            rec["answer"] = "" if gt is None else str(gt)
             if "idx" not in rec:
                 rec["idx"] = idx_counter
             idx_counter += 1

@@ -266,6 +266,10 @@ def process_sample_simple(
     result = {
         'id': sample_id,
         'question': question,
+        # 保留原始样本的元信息，便于下游 benchmark adapter 与官方 metric 使用
+        'type': sample.get('type'),
+        'level': sample.get('level'),
+        'images': list(image_paths),
         'gt_answer': gt_answer,
         'success': False,
         'error': None,
@@ -339,6 +343,10 @@ def process_sample_cot(
     result = {
         'id': sample_id,
         'question': question,
+        # 同样保留原始样本的任务/层级/图片信息
+        'type': sample.get('type'),
+        'level': sample.get('level'),
+        'images': list(image_paths),
         'gt_answer': gt_answer,
         'success': False,
         'error': None,

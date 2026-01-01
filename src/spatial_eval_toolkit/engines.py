@@ -242,6 +242,28 @@ def vllm_engine(
                 continue
 
             q_text = item.get(question_field, "")
+
+            # CrossPoint：在原问题后拼接官方的坐标指令，并补充坐标格式说明。
+            # 与 CrossPoint/eval/eval_opensource.py 中的逻辑保持一致：
+            #   question = question + ' Output the point coordinates in JSON format.'
+            benchmark_name = extra_args.get("benchmark")
+            if benchmark_name == "crosspoint":
+                item_type = item.get("type", "")
+                if item_type in ["Fine-grained Grounding", "Correspondence-Pointing"]:
+                    suffix = " Output the point coordinates in JSON format."
+                    coord_format = (
+                        extra_args.get("coord_format")
+                        or extra_args.get("coordinate_format")
+                        or "absolute"
+                    )
+                    if coord_format == "relative_1000":
+                        suffix += " Use coordinates normalized to the range [0, 1000] (x, y)."
+                    elif coord_format == "relative_1":
+                        suffix += " Use coordinates normalized to the range [0, 1] (x, y)."
+                    else:
+                        suffix += " Use absolute pixel coordinates (x, y) on the image."
+                    q_text = q_text + suffix
+
             prompt = _build_prompt(tokenizer, system_prompt, q_text, len(imgs))
 
             buffer.append({"prompt": prompt, "multi_modal_data": {"image": imgs}})

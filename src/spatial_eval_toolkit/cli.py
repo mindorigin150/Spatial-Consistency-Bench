@@ -239,8 +239,18 @@ def main() -> None:
         if args.force or not os.path.exists(pred_jsonl):
             print(f"[Run] {benchmark}/{task_name} -> {pred_jsonl}")
             extra: Dict[str, Any] = {
+                # 基本字段：问题所在的键
                 "question_field": task_cfg.get("question_field", "question"),
+                # 传递 benchmark 名称，便于在引擎内做特定处理（如 CrossPoint 拼接 prompt）
+                "benchmark": benchmark,
             }
+            # CrossPoint 等坐标任务：传递坐标格式给引擎，用于拼接更精确的输出指令
+            coord_format = (
+                task_cfg.get("coord_format")
+                or task_cfg.get("coordinate_format")
+            )
+            if coord_format:
+                extra["coord_format"] = coord_format
             if args.engine == "bagel":
                 # 将 Bagel 数据并行配置从 CLI 传入引擎
                 extra["num_workers"] = args.bagel_num_workers
