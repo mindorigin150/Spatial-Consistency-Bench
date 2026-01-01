@@ -1,75 +1,118 @@
 # benchmark/utils.py
+import glob
+import json
 import os
 import re
-import json
-import glob
+from typing import Dict, Iterable, List, Optional
+
+from PIL import Image
 
 ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.IGNORECASE | re.DOTALL)
+FINAL_ANSWER_RE = re.compile(r"Final Answer:\s*(.*?)(?:\n|$)", re.IGNORECASE)
 OPT_LINE_RE = re.compile(r"^\s*([A-Z])\s*[\.\)]\s*(.+?)\s*$")
+IMG_KEY_RE = re.compile(r"^image_(\d+)$")
 
-def ensure_dir(p):
-    os.makedirs(p, exist_ok=True)
 
-def load_jsonl(path):
-    with open(path, "r") as f:
+def ensure_dir(path: str) -> None:
+    os.makedirs(path, exist_ok=True)
+
+
+def load_jsonl(path: str) -> Iterable[Dict]:
+    with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             yield json.loads(line)
 
-def write_jsonl(path, records):
-    with open(path, "w") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-def extract_answer(text):
+def write_jsonl(path: str, records: Iterable[Dict]) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        for record in records:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def save_jsonl(path: str, records: Iterable[Dict]) -> None:
+    """
+    与 write_jsonl 等价的别名，便于在文档与代码中使用更直观的命名。
+    """
+    write_jsonl(path, records)
+
+
+def parse_answer(text: Optional[str]) -> str:
+    """
+    统一的答案解析逻辑：
+    1) 优先从 <answer>...</answer> 标签中抽取
+    2) 其次匹配 'Final Answer:' 形式
+    3) 否则返回最后一行非空文本
+    """
     if not text:
         return ""
+    text = str(text)
+
     m = ANSWER_TAG_RE.search(text)
     if m:
         return m.group(1).strip()
+
+    m = FINAL_ANSWER_RE.search(text)
+    if m:
+        return m.group(1).strip()
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if lines:
+        return lines[-1]
     return text.strip()
 
-def parse_options_from_question(q):
-    opts = {}
-    if not q:
+
+def extract_answer(text: Optional[str]) -> str:
+    """
+    向后兼容的封装，供现有评估/推理代码使用。
+    """
+    return parse_answer(text)
+
+
+def parse_options_from_question(question: Optional[str]) -> Dict[str, str]:
+    opts: Dict[str, str] = {}
+    if not question:
         return opts
-    for line in str(q).splitlines():
+    for line in str(question).splitlines():
         m = OPT_LINE_RE.match(line)
         if m:
-            k = m.group(1).upper()
-            v = m.group(2).strip()
-            if k and v:
-                opts[k] = v
+            key = m.group(1).upper()
+            value = m.group(2).strip()
+            if key and value:
+                opts[key] = value
     return opts
 
-def norm_text(s):
-    s = (s or "").strip().lower()
-    s = re.sub(r"\s+", " ", s)
-    return s
 
-def guess_letter_from_pred(pred, options_map):
-    if not pred:
+def norm_text(text: str) -> str:
+    text = (text or "").strip().lower()
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def guess_letter_from_pred(prediction: Optional[str], options_map: Optional[Dict[str, str]]) -> str:
+    if not prediction:
         return ""
-    p = pred.strip()
-    if len(p) == 1 and p.isalpha():
-        return p.upper()
-    m = re.match(r"^\s*([A-Za-z])\s*[\.\)]", p)
+    prediction = prediction.strip()
+    if len(prediction) == 1 and prediction.isalpha():
+        return prediction.upper()
+    m = re.match(r"^\s*([A-Za-z])\s*[\.\)]", prediction)
     if m:
         return m.group(1).upper()
-    p_norm = norm_text(p)
+    prediction_norm = norm_text(prediction)
     if options_map:
-        inv = {k: norm_text(v) for k, v in options_map.items()}
-        for k, v in inv.items():
-            if p_norm == v:
-                return k
-        for k, v in inv.items():
-            if v and v in p_norm:
-                return k
+        normalized_options = {key: norm_text(value) for key, value in options_map.items()}
+        for key, value in normalized_options.items():
+            if prediction_norm == value:
+                return key
+        for key, value in normalized_options.items():
+            if value and value in prediction_norm:
+                return key
     return ""
 
-def discover_input_files(task_cfg):
+
+def discover_input_files(task_cfg: Dict) -> List[str]:
     """
     返回该 task 的输入文件列表（按优先级）：
     1) test_files: 显式列表
@@ -86,4 +129,62 @@ def discover_input_files(task_cfg):
         return sorted(files)
     if "test_file" in task_cfg:
         return [task_cfg["test_file"]]
-    raise ValueError("No input specified. Please set 'test_files' or 'file_root(+pattern)' or 'test_file'.")
+    raise ValueError(
+        "No input specified. Please set 'test_files' or 'file_root(+pattern)' or 'test_file'."
+    )
+
+
+def resolve_paths(paths: List[str], image_root: Optional[str] = None) -> List[str]:
+    resolved: List[str] = []
+    for path in paths:
+        if os.path.isabs(path):
+            resolved.append(path)
+        else:
+            resolved.append(os.path.join(image_root, path) if image_root else path)
+    return resolved
+
+
+def collect_images_from_item(item: Dict) -> List[str]:
+    if "images" in item and isinstance(item["images"], list):
+        return list(item["images"])
+    pairs = []
+    for key, value in item.items():
+        match = IMG_KEY_RE.match(key)
+        if match and isinstance(value, str) and value:
+            idx = int(match.group(1))
+            pairs.append((idx, value))
+    pairs.sort(key=lambda x: x[0])
+    return [v for _, v in pairs]
+
+
+def load_image_safe(path: str) -> Optional[Image.Image]:
+    try:
+        return Image.open(path).convert("RGB")
+    except Exception as exc:  # noqa: BLE001
+        print(f"Image load error: {path} ({exc})")
+        return None
+
+
+def build_task_output_path(
+    outputs_root: str,
+    model_name: str,
+    benchmark: str,
+    task_name: str,
+) -> str:
+    """
+    构造未来统一的数据目录中，单个 task 的预测输出路径。
+    Phase 1 中仅提供工具函数，尚未在主流程中启用。
+    """
+    return os.path.join(outputs_root, model_name, benchmark, f"{task_name}.jsonl")
+
+
+def build_benchmark_results_path(
+    results_root: str,
+    model_name: str,
+    benchmark: str,
+) -> str:
+    """
+    构造未来统一的数据目录中，单个 benchmark 的汇总结果路径。
+    Phase 1 中仅提供工具函数，尚未在主流程中启用。
+    """
+    return os.path.join(results_root, model_name, f"{benchmark}.json")

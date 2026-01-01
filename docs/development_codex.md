@@ -366,3 +366,31 @@ python run_benchmark.py \
 
 目前框架和目录设计已经按你的建议（`data/results` + `data/outputs`）写入本文件。  
 如果整体方向没有问题，下一步我会从 Phase 1 开始对现有脚本进行重构与落地实现。  
+
+---
+
+## 10. 当前实现进度（由 Codex 自动更新）
+
+> 本小节用于简要记录已经完成的阶段性工作，方便与代码对应。
+
+- Phase 1（进行中 → 初版完成）
+  - 在 `utils.py` 中整理并统一了基础工具函数：
+    - JSONL I/O：`load_jsonl`、`write_jsonl`、`save_jsonl`。
+    - 目录工具：`ensure_dir`。
+    - 选择题解析相关工具：`parse_options_from_question`、`guess_letter_from_pred` 等。
+    - 统一的答案解析函数：`parse_answer` / `extract_answer`，支持 `<answer>...</answer>` 与 `Final Answer:` 两种常见模式。
+    - 图像相关工具：`resolve_paths`、`collect_images_from_item`、`load_image_safe`。
+    - 为未来统一目录结构预留了辅助函数：
+      - `build_task_output_path(outputs_root, model_name, benchmark, task_name)`
+      - `build_benchmark_results_path(results_root, model_name, benchmark)`
+  - `run_benchmark.py`：
+    - 改为复用 `utils.py` 中的图像路径与加载工具，避免重复实现。
+    - 保持 CLI 参数与输出目录结构不变（仍使用 `results/<model>/{raw,metrics}` 与 `summary_*.json`），仅做内部依赖整理。
+  - `evaluate.py`：
+    - 继续通过 `extract_answer` 使用统一的答案解析逻辑，行为在原有基础上做了「向后兼容的增强」：额外支持 `Final Answer:` 模式。
+
+- 验证说明
+  - 目前已通过 `python -m compileall .` 对仓库进行语法级检查，确保重构后的脚本至少在导入与编译阶段无错误。
+  - 尚未在本环境中跑完整的 Spatial-Consistency benchmark 实验；建议在你本地按原有命令（如 `bash run.sh` 或 `python run_benchmark.py ...`）跑一个小任务做 sanity check，确认数值表现与预期一致。
+
+后续 Phase 2–5 将在上述基础上逐步落地，包括引擎抽象、四个 benchmark 的 adapter、统一 CLI 与文档更新等。
