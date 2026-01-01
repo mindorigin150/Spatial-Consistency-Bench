@@ -111,9 +111,13 @@ def _build_model_config(args: argparse.Namespace) -> Dict[str, Any]:
             "max_tokens": args.max_tokens,
         }
     if args.engine == "bagel":
-        return {
+        cfg: Dict[str, Any] = {
             "model_path": model_name,
         }
+        # Bagel 专用参数（如数据并行 worker 数）
+        if getattr(args, "bagel_num_workers", None) is not None:
+            cfg["num_workers"] = args.bagel_num_workers
+        return cfg
     raise ValueError(f"Unknown engine: {args.engine!r}")
 
 
@@ -172,6 +176,13 @@ def main() -> None:
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--tensor-parallel-size", type=int, default=1)
+    # Bagel 相关参数
+    ap.add_argument(
+        "--bagel-num-workers",
+        type=int,
+        default=1,
+        help="Bagel 数据并行 worker 数（默认为 1，表示不分片）",
+    )
     ap.add_argument(
         "--force",
         action="store_true",
@@ -212,15 +223,22 @@ def main() -> None:
         print(f"[Prepare] {benchmark}/{task_name} -> {input_jsonl}")
         adapter.prepare_inputs(task_cfg, output_jsonl=input_jsonl)
 
-        # 2) 推理：写预测 JSONL
+        # 2) 推理：写预测 JSONL（按 mode 区分，避免不同模式覆盖）
+        pred_task_name = f"{task_name}_{mode}"
         pred_jsonl = build_task_output_path(
             outputs_root=args.outputs_dir,
             model_name=model_name,
             benchmark=benchmark,
-            task_name=task_name,
+            task_name=pred_task_name,
         )
         if args.force or not os.path.exists(pred_jsonl):
             print(f"[Run] {benchmark}/{task_name} -> {pred_jsonl}")
+            extra: Dict[str, Any] = {
+                "question_field": task_cfg.get("question_field", "question"),
+            }
+            if args.engine == "bagel":
+                # 将 Bagel 数据并行配置从 CLI 传入引擎
+                extra["num_workers"] = args.bagel_num_workers
             run_inference(
                 engine=args.engine,
                 model_config=model_config,
@@ -228,9 +246,7 @@ def main() -> None:
                 output_jsonl=pred_jsonl,
                 image_root=image_root,
                 mode=mode,
-                extra_args={
-                    "question_field": task_cfg.get("question_field", "question"),
-                },
+                extra_args=extra,
             )
         else:
             print(f"[Skip] predictions exists: {pred_jsonl}")
@@ -247,7 +263,7 @@ def main() -> None:
         print(f"[Eval] {benchmark}/{task_name}")
         adapter.evaluate_outputs(task_cfg, predictions_jsonl=pred_jsonl, summary_dict=summary)
 
-    # 4) 每个 benchmark 单独写 summary JSON
+    # 4) 每个 benchmark 单独写 summary JSON（按 mode 区分文件，避免覆盖）
     for benchmark, summary in summaries.items():
         tasks_info = summary.get("tasks", {})
         scores = []
@@ -264,6 +280,11 @@ def main() -> None:
             model_name=model_name,
             benchmark=benchmark,
         )
+        # 在文件名中加入 mode 后缀，例如 spatial_consistency_raw_qa.json
+        if global_mode:
+            base, ext = os.path.splitext(out_path)
+            out_path = f"{base}_{global_mode}{ext}"
+
         ensure_dir(os.path.dirname(out_path))
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
@@ -272,4 +293,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

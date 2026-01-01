@@ -1,7 +1,8 @@
 import json
 import math
 import os
-from typing import Any, Dict, Optional
+from multiprocessing import get_context
+from typing import Any, Dict, List, Optional
 
 from tqdm import tqdm
 from vllm import SamplingParams
@@ -40,6 +41,76 @@ ENGINES: Dict[str, Any] = {}
 def register_engine(name: str, fn) -> None:
     """注册推理引擎实现。"""
     ENGINES[name] = fn
+
+
+def _list_visible_gpus() -> List[str]:
+    """获取当前进程可见的 GPU ID 列表（字符串形式）。"""
+    env = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if env:
+        return [x.strip() for x in env.split(",") if x.strip() != ""]
+    try:
+        import torch
+
+        n = torch.cuda.device_count()
+    except Exception:
+        n = 0
+    return [str(i) for i in range(n)]
+
+
+def _shard_jsonl(input_path: str, num_shards: int, tmp_dir: str) -> List[str]:
+    """将一个 JSONL 文件按行数平均切分为若干分片，返回分片路径列表。"""
+    if num_shards <= 1:
+        return [input_path]
+
+    ensure_dir(tmp_dir)
+    # 预先统计总行数
+    with open(input_path, "rb") as f:
+        total = sum(1 for _ in f)
+    if total == 0:
+        return [input_path]
+
+    # 计算每个分片的目标行数（最后一个分片容纳剩余）
+    base = total // num_shards
+    rest = total % num_shards
+    shard_sizes = [base + (1 if i < rest else 0) for i in range(num_shards)]
+
+    shard_paths: List[str] = []
+    writers = []
+    for i in range(num_shards):
+        shard_path = os.path.join(tmp_dir, f"shard_{i:02d}.jsonl")
+        shard_paths.append(shard_path)
+        writers.append(open(shard_path, "w", encoding="utf-8"))
+
+    try:
+        shard_idx = 0
+        written_in_shard = 0
+        with open(input_path, "r", encoding="utf-8") as f:
+            for line in f:
+                while shard_idx < num_shards and shard_sizes[shard_idx] == 0:
+                    shard_idx += 1
+                    written_in_shard = 0
+                if shard_idx >= num_shards:
+                    break
+                writers[shard_idx].write(line)
+                written_in_shard += 1
+                shard_sizes[shard_idx] -= 1
+    finally:
+        for w in writers:
+            w.close()
+
+    return shard_paths
+
+
+def _bagel_worker(args: Dict[str, Any], cuda_devices: Optional[str]) -> None:
+    """子进程入口：在独立进程中运行一次 Bagel 推理。"""
+    if cuda_devices is not None:
+        # 在用户视角下显示物理 GPU 分配情况（在设置 CUDA_VISIBLE_DEVICES 之前打印）
+        print(f"[Bagel worker] Assigned physical GPU(s): {cuda_devices}")
+        os.environ["CUDA_VISIBLE_DEVICES"] = cuda_devices
+    # 延迟导入，避免在主进程中过早初始化 GPU 相关状态
+    from infer import run_bagel_inference
+
+    run_bagel_inference(**args)
 
 
 def run_inference(
@@ -183,6 +254,7 @@ def vllm_engine(
                     rec = dict(orig)
                     rec["answer"] = ans
                     writer.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                writer.flush()
                 buffer.clear()
                 originals.clear()
 
@@ -193,6 +265,7 @@ def vllm_engine(
                 rec = dict(orig)
                 rec["answer"] = ans
                 writer.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            writer.flush()
     finally:
         writer.close()
         samples_bar.close()
@@ -215,8 +288,6 @@ def bagel_engine(
 
     当前实现侧重于提供统一入口，具体超参映射通过 model_config/extra_args 传入。
     """
-    from infer import run_bagel_inference
-
     if extra_args is None:
         extra_args = {}
 
@@ -246,6 +317,7 @@ def bagel_engine(
         "cfg_renorm_min",
         "cfg_renorm_type",
         "output_dir",
+        "verbose",
     ]
 
     for key in bagel_keys:
@@ -253,8 +325,82 @@ def bagel_engine(
             kwargs[key] = model_config[key]
         elif key in extra_args:
             kwargs[key] = extra_args[key]
+            
+    if mode == "raw_qa":
+        kwargs["enable_cot"] = False
+    elif mode == "ffr":
+        kwargs["enable_cot"] = True
+    else:
+        raise ValueError(f"Unsupported mode: {mode}")
 
-    run_bagel_inference(**kwargs)
+    # 数据并行：num_workers>1 时按 JSONL 分片，多进程并发推理
+    num_workers = int(extra_args.get("num_workers", model_config.get("num_workers", 1)))
+    if num_workers <= 1:
+        # 单进程路径，直接调用
+        # 默认在评测工具中关闭逐样本详细日志，可通过 verbose=True 打开
+        kwargs.setdefault("verbose", False)
+        from infer import run_bagel_inference
+
+        run_bagel_inference(**kwargs)
+        return
+
+    visible_gpus = _list_visible_gpus()
+    if not visible_gpus:
+        raise RuntimeError("No CUDA device available but num_workers > 1 was requested.")
+
+    # worker 数量不能超过可见 GPU 数量
+    max_workers = len(visible_gpus)
+    if num_workers > max_workers:
+        num_workers = max_workers
+
+    # 每个 worker 只使用单卡；具体分片由 CUDA_VISIBLE_DEVICES 控制
+    kwargs["num_gpus"] = 1
+    kwargs.setdefault("verbose", False)
+
+    tmp_dir = os.path.join(os.path.dirname(output_jsonl) or ".", ".bagel_shards")
+    ensure_dir(tmp_dir)
+    shard_inputs = _shard_jsonl(input_jsonl, num_workers, tmp_dir)
+
+    ctx = get_context("spawn")
+    procs = []
+    shard_outputs: List[str] = []
+
+    # 为每个 shard 分配一个 GPU，如果 shard 数量少于 GPU，则只使用前 num_workers 张
+    for idx, shard_in in enumerate(shard_inputs):
+        shard_out = os.path.join(tmp_dir, f"shard_{idx:02d}_out.jsonl")
+        shard_outputs.append(shard_out)
+
+        worker_args = dict(kwargs)
+        worker_args["input_file"] = shard_in
+        worker_args["output_file"] = shard_out
+
+        # 如果启用了 CoT 推理，为每个 worker 使用独立的 output_dir，防止文件夹命名冲突
+        if worker_args.get("enable_cot", False):
+            base_output_dir = worker_args.get("output_dir", "inference_outputs")
+            worker_args["output_dir"] = os.path.join(base_output_dir, f"shard_{idx:02d}")
+
+        gpu_id = visible_gpus[idx % len(visible_gpus)]
+        p = ctx.Process(target=_bagel_worker, args=(worker_args, gpu_id))
+        p.start()
+        procs.append(p)
+
+    # 等待所有子进程结束
+    for p in procs:
+        p.join()
+        if p.exitcode != 0:
+            raise RuntimeError(f"Bagel worker process exited with code {p.exitcode}")
+
+    # 合并各分片输出为最终 JSONL
+    ensure_dir(os.path.dirname(output_jsonl))
+    with open(output_jsonl, "w", encoding="utf-8") as fout:
+        for shard_out in shard_outputs:
+            if not os.path.exists(shard_out):
+                continue
+            with open(shard_out, "r", encoding="utf-8") as fin:
+                for line in fin:
+                    fout.write(line)
+
+    # 分片文件保留在 .bagel_shards 中，方便排查问题，如需可后续清理
 
 
 register_engine("bagel", bagel_engine)

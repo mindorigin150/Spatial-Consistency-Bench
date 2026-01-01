@@ -603,6 +603,9 @@ def _run_bagel_with_args(args) -> None:
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
+    # 显式提示当前运行将写入的 JSONL 路径，便于在外部监控
+    print(f"Writing incremental results to: {args.output_file}")
+
     # Open output file for writing incrementally
     with open(args.output_file, 'w', encoding='utf-8') as f_out:
         for i, sample in enumerate(tqdm(samples, desc="Processing samples")):
