@@ -413,4 +413,46 @@ python run_benchmark.py \
   - 目前已通过 `python -m compileall .` 对仓库进行语法级检查，确保重构后的脚本至少在导入与编译阶段无错误。
   - 尚未在本环境中跑完整的 Spatial-Consistency benchmark 实验；建议在你本地按原有命令（如 `bash run.sh` 或 `python run_benchmark.py ...`）跑一个小任务做 sanity check，确认数值表现与预期一致。
 
-后续 Phase 2–5 将在上述基础上逐步落地，包括引擎抽象、四个 benchmark 的 adapter、统一 CLI 与文档更新等。
+- Phase 3（benchmark adapters：已完成首版）
+  - 新增 `benchmarks/` 目录与基类/注册表：
+    - `benchmarks/__init__.py` 中定义 `BenchmarkAdapter` 抽象、全局注册表 `ADAPTERS`、`register_adapter`/`get_adapter` 等；
+    - 导入各具体 benchmark 模块以触发注册逻辑。
+  - 为四个 benchmark 实现首版 adapter：
+    - `benchmarks/spatial_consistency.py`：
+      - `prepare_inputs`：从 `tasks.yaml` 提供的 `test_files` 等字段读取原始 JSONL，补齐 `id`、标准化 `images` 字段，写出统一输入 JSONL；
+      - `evaluate_outputs`：在统一预测 JSONL 上复用 `evaluate.py` 中的选择题评估逻辑，产出包含 `metrics` / `primary_metric` / `score` 的任务级结果。
+    - `benchmarks/mindcube.py`、`benchmarks/mmsi_bench.py`、`benchmarks/crosspoint.py`：
+      - 各自实现了从原始数据格式到统一 JSONL 的最小必要转换（填充 `id`、`question`、`gt_answer`、`images` 等）；
+      - 统一使用 `benchmarks/utils_simple_accuracy.py` 提供的简化准确率计算函数，输出与 Spatial-Consistency 相同外壳结构的任务级结果。
+  - 目前四个 benchmark 都可以在统一 JSONL schema 下完成「准备输入 → 推理 → 计算基础准确率」的闭环，后续如果需要更丰富的指标，可以在各自 adapter 内独立扩展 `metrics` 字段。
+
+- Phase 4（统一 CLI 与输出目录：已完成首版）
+  - 将 `run_benchmark.py` 重构为统一评估入口脚本：
+    - 支持通过：
+      - `--engine` 在 `vllm` / `bagel` 之间切换；
+      - `--benchmark-filter` / `--task-filter` 选择要运行的 benchmark 与任务；
+      - `--data-root` 统一为任务配置中的相对路径补前缀，避免硬编码机器路径。
+    - 使用统一的输出目录布局（符合「data/outputs + data/results」的设计）：
+      - 细粒度结果：
+        - `data/outputs/<model_name>/<benchmark>/<task_name>_inputs.jsonl`（adapter 生成的标准化输入）；
+        - `data/outputs/<model_name>/<benchmark>/<task_name>.jsonl`（推理后的预测结果）。
+      - 汇总结果：
+        - `data/results/<model_name>/<benchmark>.json`，只保留任务级指标与整体平均分。
+    - 主循环逻辑：
+      - 对每个任务调用 adapter 的 `prepare_inputs` 生成输入 JSONL；
+      - 调用 `run_inference`（engine 抽象）写出预测 JSONL；
+      - 调用 adapter 的 `evaluate_outputs` 在内存中的 `summary_dict` 上累积任务级结果；
+      - 所有任务完成后，为每个 benchmark 计算简单平均得分 `overall.avg_score`，并写入对应的 summary JSON。
+  - 与 Phase 1–2 的引擎抽象结合后，目前整个评估流程已经统一为：
+    - `run_benchmark.py`（CLI 调度） → `benchmarks/*`（adapter） → `engines.py`（推理引擎） → 统一输出目录。
+
+- Phase 5（文档与整理：当前阶段）
+  - 将原先英文版的 Bagel 推理指南 `inference_guide.md` 重写为中文文档，并加入统一 eval toolkit 的使用说明：
+    - 重点说明何时使用 `run_benchmark.py`（多 benchmark 统一评估）以及何时直接使用 `infer.py`（单独 Bagel 推理）；
+    - 解释统一输出目录结构：`data/outputs/<model>/<benchmark>/<task>.jsonl` 与 `data/results/<model>/<benchmark>.json`。
+  - 新增 `docs/benchmarks.md`：
+    - 概要介绍四个 benchmark 的定位、在 `tasks.yaml` / CLI 中使用的 `benchmark` 名称；
+    - 给出每个 benchmark 的典型运行命令与结果文件位置，方便查阅。
+  - 本文件（`docs/development_codex.md`）本节增加了对 Phase 3–5 现实进度的简要总结，以便后续对照实现与设计。
+
+整体而言，设计文档中提出的分层结构（统一 CLI → benchmark adapters → 推理引擎 → 工具函数）已经在代码层面落地，输出目录也按「data/outputs + data/results」的形式与最初讨论保持一致。后续如需新增 benchmark 或扩展更复杂的指标，可以直接在 `benchmarks/*` 中按当前模式迭代。 

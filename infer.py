@@ -1,0 +1,647 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+Batch inference script for Bagel-Zebra-CoT model
+Processes JSONL input files with multiple images per question
+Supports full Chain-of-Thought reasoning with interleaved text and image generation
+"""
+
+import os
+import json
+import argparse
+from typing import List, Dict, Any
+from tqdm import tqdm
+import re
+
+from PIL import Image
+import torch
+from accelerate import infer_auto_device_map, load_checkpoint_and_dispatch, init_empty_weights
+
+from data.transforms import ImageTransform
+from data.data_utils import add_special_tokens
+from modeling.bagel import (
+    BagelConfig, Bagel, Qwen2Config, Qwen2ForCausalLM, SiglipVisionConfig, SiglipVisionModel
+)
+from modeling.qwen2 import Qwen2Tokenizer
+from modeling.autoencoder import load_ae
+from inferencer import InterleaveInferencer
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description='Batch inference for Bagel-Zebra-CoT')
+    parser.add_argument('--model_path', type=str, required=True,
+                        help='Path to the model checkpoint directory')
+    parser.add_argument('--num_gpus', type=int, default=None,
+                        help='Number of GPUs to use (default: use all available)')
+    parser.add_argument('--input_file', type=str, required=True,
+                        help='Path to input JSONL file')
+    parser.add_argument('--image_base_dir', type=str, default='.',
+                        help='Base directory for image paths')
+    parser.add_argument('--output_file', type=str, required=True,
+                        help='Path to output JSONL file')
+    parser.add_argument('--output_dir', type=str, default='inference_outputs',
+                        help='Directory to save generated images and metadata')
+    parser.add_argument('--checkpoint_file', type=str, default='model_bf16.safetensors',
+                        help='Checkpoint file name (default: model_bf16.safetensors)')
+    parser.add_argument('--max_mem_per_gpu', type=str, default='80GiB',
+                        help='Maximum memory per GPU (default: 80GiB)')
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Random seed for reproducibility')
+
+    # CoT options
+    parser.add_argument('--enable_cot', action='store_true',
+                        help='Enable Chain-of-Thought reasoning with image generation')
+    parser.add_argument('--max_cot_iterations', type=int, default=10,
+                        help='Maximum number of CoT iterations (default: 10)')
+
+    # Inference hyperparameters
+    parser.add_argument('--do_sample', type=bool, default=True,
+                        help='Whether to use sampling')
+    parser.add_argument('--text_temperature', type=float, default=0.3,
+                        help='Temperature for text generation')
+    parser.add_argument('--cfg_text_scale', type=float, default=4.0,
+                        help='CFG scale for text')
+    parser.add_argument('--cfg_img_scale', type=float, default=2.0,
+                        help='CFG scale for image')
+    parser.add_argument('--num_timesteps', type=int, default=50,
+                        help='Number of timesteps for diffusion')
+    parser.add_argument('--timestep_shift', type=float, default=3.0,
+                        help='Timestep shift')
+    parser.add_argument('--cfg_renorm_min', type=float, default=0.0,
+                        help='CFG renorm min')
+    parser.add_argument('--cfg_renorm_type', type=str, default='text_channel',
+                        help='CFG renorm type')
+
+    return parser.parse_args()
+
+
+def setup_model(args):
+    """Initialize and load the model"""
+    checkpoint_dir = args.model_path
+    checkpoint_path = os.path.join(checkpoint_dir, args.checkpoint_file)
+
+    print(f"Loading model from: {checkpoint_dir}")
+    print(f"Checkpoint file: {args.checkpoint_file}")
+
+    # Show GPU info
+    num_gpus = args.num_gpus if args.num_gpus is not None else torch.cuda.device_count()
+    print(f"Using {num_gpus} GPU(s) out of {torch.cuda.device_count()} available")
+    print("GPU memory per device:")
+    for i in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(i)
+        print(f"  GPU {i}: {props.name}, {props.total_memory / 1e9:.1f} GB")
+
+    # Load configs
+    llm_config = Qwen2Config.from_json_file(os.path.join(checkpoint_dir, "llm_config.json"))
+    llm_config.qk_norm = True
+    llm_config.tie_word_embeddings = False
+    llm_config.layer_module = "Qwen2MoTDecoderLayer"
+
+    vit_config = SiglipVisionConfig.from_json_file(os.path.join(checkpoint_dir, "vit_config.json"))
+    vit_config.rope = False
+    vit_config.num_hidden_layers = vit_config.num_hidden_layers - 1
+
+    vae_model, vae_config = load_ae(local_path=os.path.join(checkpoint_dir, "ae.safetensors"))
+
+    config = BagelConfig(
+        visual_gen=True,
+        visual_und=True,
+        llm_config=llm_config,
+        vit_config=vit_config,
+        vae_config=vae_config,
+        vit_max_num_patch_per_side=70,
+        connector_act='gelu_pytorch_tanh',
+        latent_patch_size=2,
+        max_latent_size=64,
+    )
+
+    # Create model with empty weights
+    print("Initializing model...")
+    with init_empty_weights():
+        language_model = Qwen2ForCausalLM(llm_config)
+        vit_model = SiglipVisionModel(vit_config)
+        model = Bagel(language_model, vit_model, config)
+        model.vit_model.vision_model.embeddings.convert_conv2d_to_linear(vit_config, meta=True)
+
+    # Load tokenizer
+    tokenizer = Qwen2Tokenizer.from_pretrained(checkpoint_dir)
+    tokenizer, new_token_ids, _ = add_special_tokens(tokenizer)
+
+    # Image transforms
+    vae_transform = ImageTransform(1024, 512, 16)
+    vit_transform = ImageTransform(980, 512, 14)
+
+    # Device mapping
+    print("Setting up device mapping...")
+    device_map = infer_auto_device_map(
+        model,
+        max_memory={i: args.max_mem_per_gpu for i in range(num_gpus)},
+        no_split_module_classes=["Bagel", "Qwen2MoTDecoderLayer"],
+        dtype=torch.bfloat16,
+    )
+
+    # Handle same-device modules
+    same_device_modules = [
+        'language_model.model.embed_tokens',
+        'time_embedder',
+        'latent_pos_embed',
+        'vae2llm',
+        'llm2vae',
+        'connector',
+        'vit_pos_embed'
+    ]
+
+    if num_gpus == 1:
+        first_device = device_map.get(same_device_modules[0], "cuda:0")
+        for k in same_device_modules:
+            if k in device_map:
+                device_map[k] = first_device
+            else:
+                device_map[k] = "cuda:0"
+    else:
+        first_device = device_map.get(same_device_modules[0])
+        if first_device is not None:
+            for k in same_device_modules:
+                if k in device_map:
+                    device_map[k] = first_device
+
+    print("Loading checkpoint...")
+    model = load_checkpoint_and_dispatch(
+        model,
+        checkpoint=checkpoint_path,
+        device_map=device_map,
+        offload_buffers=False,
+        dtype=torch.bfloat16,
+        force_hooks=True,
+    )
+
+    model = model.eval()
+    print(f"Model loaded! dtype: {next(model.parameters()).dtype}")
+
+    # Show memory usage
+    print("GPU memory usage after loading:")
+    for i in range(num_gpus):
+        if torch.cuda.memory_allocated(i) > 0:
+            allocated = torch.cuda.memory_allocated(i) / 1e9
+            cached = torch.cuda.memory_reserved(i) / 1e9
+            print(f"  GPU {i}: {allocated:.1f}GB allocated, {cached:.1f}GB cached")
+
+    return model, vae_model, tokenizer, vae_transform, vit_transform, new_token_ids
+
+
+def load_images(image_paths: List[str], image_base_dir: str) -> List[Image.Image]:
+    """Load multiple images from paths"""
+    images = []
+    for img_path in image_paths:
+        full_path = os.path.join(image_base_dir, img_path)
+        try:
+            img = Image.open(full_path).convert('RGB')
+            images.append(img)
+        except Exception as e:
+            print(f"Warning: Failed to load image {full_path}: {e}")
+            return None
+    return images
+
+
+def extract_answer(text: str) -> str:
+    """Extract answer from model output"""
+    # Try to extract from <answer> tags first
+    answer_match = re.search(r'<answer>(.*?)</answer>', text, re.DOTALL | re.IGNORECASE)
+    if answer_match:
+        return answer_match.group(1).strip()
+
+    # Try to extract from "Final Answer:" pattern
+    final_answer_match = re.search(r'Final Answer:\s*(.*?)(?:\n|$)', text, re.IGNORECASE)
+    if final_answer_match:
+        return final_answer_match.group(1).strip()
+
+    # If no pattern found, return the last non-empty line
+    lines = [line.strip() for line in text.split('\n') if line.strip()]
+    if lines:
+        return lines[-1]
+
+    return text.strip()
+
+
+def process_sample_simple(
+    sample: Dict[str, Any],
+    inferencer: InterleaveInferencer,
+    image_base_dir: str,
+    inference_hyper: Dict[str, Any],
+    system_prompt: str
+) -> Dict[str, Any]:
+    """Process a single sample without CoT (understanding only)"""
+
+    sample_id = sample.get('id', 'unknown')
+    question = sample.get('question', sample.get('input_prompt', ''))
+    image_paths = sample.get('images', [])
+    gt_answer = sample.get('gt_answer', '')
+
+    result = {
+        'id': sample_id,
+        'question': question,
+        'gt_answer': gt_answer,
+        'success': False,
+        'error': None,
+        'answer': None,
+        'full_output': None,
+        'reasoning_steps': []
+    }
+
+    try:
+        # Load images
+        images = None
+        if image_paths:
+            images = load_images(image_paths, image_base_dir)
+            if images is None:
+                result['error'] = 'Failed to load one or more images'
+                return result
+
+        # Prepare input
+        if images:
+            current_input = [question] + images
+        else:
+            current_input = [question]
+
+        # Run inference (understanding mode only)
+        output = inferencer.interleave_inference(
+            current_input,
+            understanding_output=True,
+            system_prompt=system_prompt,
+            **inference_hyper
+        )
+
+        # Extract text from output
+        full_output = output[0]
+
+        # Try to extract the actual response
+        if '<|im_start|>' in full_output and '<|im_end|>' in full_output:
+            extracted_text = full_output.split('<|im_end|>')[0].split('<|im_start|>')[-1].strip()
+        else:
+            extracted_text = full_output
+
+        # Extract answer
+        predicted_answer = extract_answer(extracted_text)
+
+        result['success'] = True
+        result['answer'] = predicted_answer
+        result['full_output'] = extracted_text
+
+    except Exception as e:
+        result['error'] = str(e)
+        print(f"Error processing sample {sample_id}: {e}")
+
+    return result
+
+
+def process_sample_cot(
+    sample: Dict[str, Any],
+    inferencer: InterleaveInferencer,
+    image_base_dir: str,
+    output_dir: str,
+    inference_hyper: Dict[str, Any],
+    system_prompt: str,
+    max_iterations: int = 10
+) -> Dict[str, Any]:
+    """Process a single sample with full CoT reasoning and image generation"""
+
+    sample_id = sample.get('id', 'unknown')
+    question = sample.get('question', sample.get('input_prompt', ''))
+    image_paths = sample.get('images', [])
+    gt_answer = sample.get('gt_answer', '')
+
+    result = {
+        'id': sample_id,
+        'question': question,
+        'gt_answer': gt_answer,
+        'success': False,
+        'error': None,
+        'answer': None,
+        'full_output': None,
+        'reasoning_steps': [],
+        'generated_images': [],
+        'input_images': []
+    }
+
+    # Create sample-specific output folder
+    sample_output_dir = os.path.join(output_dir, f"sample_{sample_id}")
+    images_folder = os.path.join(sample_output_dir, "images")
+    os.makedirs(images_folder, exist_ok=True)
+
+    try:
+        # Load and save input images
+        images = None
+        if image_paths:
+            images = load_images(image_paths, image_base_dir)
+            if images is None:
+                result['error'] = 'Failed to load one or more images'
+                return result
+
+            # Save input images
+            for i, img in enumerate(images):
+                input_img_path = os.path.join(images_folder, f"input_image_{i+1}.png")
+                img.save(input_img_path)
+                result['input_images'].append(f"images/input_image_{i+1}.png")
+
+        # Prepare initial input
+        if images:
+            current_input = [question] + images
+        else:
+            current_input = [question]
+
+        # CoT reasoning loop
+        reasoning_text = []
+        reasoning_images = []
+        iteration = 0
+
+        while iteration < max_iterations:
+            # Step 1: Get understanding output (text reasoning)
+            output = inferencer.interleave_inference(
+                current_input,
+                understanding_output=True,
+                system_prompt=system_prompt,
+                **inference_hyper
+            )
+
+            full_output = output[0]
+
+            # Extract text
+            if '<|im_start|>' in full_output and '<|im_end|>' in full_output:
+                extracted_text = full_output.split('<|im_end|>')[0].split('<|im_start|>')[-1].strip()
+            else:
+                extracted_text = full_output
+
+            # Check for stopping conditions
+            has_final_answer = 'Final Answer:' in extracted_text or '<answer>' in extracted_text
+
+            # Add reasoning text
+            reasoning_text.append(extracted_text)
+
+            # Add to result
+            step_data = {
+                'step': iteration + 1,
+                'text': extracted_text,
+                'image': None
+            }
+
+            # If we have a final answer, stop
+            if has_final_answer:
+                current_input = current_input + [extracted_text]
+                result['reasoning_steps'].append(step_data)
+                break
+
+            # Step 2: Generate image based on current reasoning
+            current_input_with_reasoning = current_input + [extracted_text]
+
+            try:
+                output = inferencer.interleave_inference(
+                    current_input_with_reasoning,
+                    understanding_output=False,  # Generate image
+                    system_prompt=system_prompt,
+                    **inference_hyper
+                )
+
+                image_output = output[0]
+
+                # Save generated image
+                image_filename = f'reasoning_image_{iteration + 1}.png'
+                image_path = os.path.join(images_folder, image_filename)
+                image_output.save(image_path)
+
+                relative_image_path = f"images/{image_filename}"
+                reasoning_images.append(image_output)
+                result['generated_images'].append(relative_image_path)
+
+                step_data['image'] = relative_image_path
+
+                # Update input for next iteration
+                current_input = current_input_with_reasoning + [image_output]
+
+            except Exception as e:
+                # If image generation fails, continue with text only
+                print(f"Warning: Image generation failed at iteration {iteration + 1}: {e}")
+                current_input = current_input_with_reasoning
+
+            result['reasoning_steps'].append(step_data)
+            iteration += 1
+
+        # Extract final answer from the last reasoning step
+        if reasoning_text:
+            final_text = reasoning_text[-1]
+            predicted_answer = extract_answer(final_text)
+            result['answer'] = predicted_answer
+            result['full_output'] = '\n\n'.join(reasoning_text)
+
+        # Save metadata JSON
+        metadata = {
+            'id': sample_id,
+            'question': question,
+            'gt_answer': gt_answer,
+            'answer': result['answer'],
+            'input_images': result['input_images'],
+            'reasoning_steps': result['reasoning_steps'],
+            'total_steps': len(result['reasoning_steps']),
+            'total_generated_images': len(result['generated_images'])
+        }
+
+        metadata_path = os.path.join(sample_output_dir, "metadata.json")
+        with open(metadata_path, 'w', encoding='utf-8') as f:
+            json.dump(metadata, f, indent=2, ensure_ascii=False)
+
+        result['success'] = True
+        result['metadata_path'] = metadata_path
+
+    except Exception as e:
+        result['error'] = str(e)
+        print(f"Error processing sample {sample_id}: {e}")
+        import traceback
+        traceback.print_exc()
+
+    return result
+
+
+def run_bagel_inference(
+    model_path: str,
+    input_file: str,
+    output_file: str,
+    image_base_dir: str = ".",
+    output_dir: str = "inference_outputs",
+    num_gpus: int | None = None,
+    checkpoint_file: str = "model_bf16.safetensors",
+    max_mem_per_gpu: str = "80GiB",
+    seed: int = 42,
+    enable_cot: bool = False,
+    max_cot_iterations: int = 10,
+    do_sample: bool = True,
+    text_temperature: float = 0.3,
+    cfg_text_scale: float = 4.0,
+    cfg_img_scale: float = 2.0,
+    num_timesteps: int = 50,
+    timestep_shift: float = 3.0,
+    cfg_renorm_min: float = 0.0,
+    cfg_renorm_type: str = "text_channel",
+) -> None:
+    """供外部（如 engines.py）调用的 Bagel 批量推理入口。"""
+    args = argparse.Namespace(
+        model_path=model_path,
+        num_gpus=num_gpus,
+        input_file=input_file,
+        image_base_dir=image_base_dir,
+        output_file=output_file,
+        output_dir=output_dir,
+        checkpoint_file=checkpoint_file,
+        max_mem_per_gpu=max_mem_per_gpu,
+        seed=seed,
+        enable_cot=enable_cot,
+        max_cot_iterations=max_cot_iterations,
+        do_sample=do_sample,
+        text_temperature=text_temperature,
+        cfg_text_scale=cfg_text_scale,
+        cfg_img_scale=cfg_img_scale,
+        num_timesteps=num_timesteps,
+        timestep_shift=timestep_shift,
+        cfg_renorm_min=cfg_renorm_min,
+        cfg_renorm_type=cfg_renorm_type,
+    )
+    _run_bagel_with_args(args)
+
+
+def _run_bagel_with_args(args) -> None:
+    # Set random seed
+    import random
+    import numpy as np
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(args.seed)
+        torch.cuda.manual_seed_all(args.seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+    # Create output directory
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    # Setup model
+    model, vae_model, tokenizer, vae_transform, vit_transform, new_token_ids = setup_model(args)
+
+    # Create inferencer
+    inferencer = InterleaveInferencer(
+        model=model,
+        vae_model=vae_model,
+        tokenizer=tokenizer,
+        vae_transform=vae_transform,
+        vit_transform=vit_transform,
+        new_token_ids=new_token_ids,
+    )
+
+    # Inference hyperparameters
+    inference_hyper = dict(
+        do_sample=args.do_sample,
+        text_temperature=args.text_temperature,
+        cfg_text_scale=args.cfg_text_scale,
+        cfg_img_scale=args.cfg_img_scale,
+        cfg_interval=[0.0, 1.0],
+        timestep_shift=args.timestep_shift,
+        num_timesteps=args.num_timesteps,
+        cfg_renorm_min=args.cfg_renorm_min,
+        cfg_renorm_type=args.cfg_renorm_type,
+    )
+
+    # System prompts
+    if args.enable_cot:
+        system_prompt = '''You are an AI reasoning assistant capable of step-by-step interleaved text and visual chain of thought. Think step by step and generate visual aids to enhance your problem-solving. You should first think about the reasoning and planning process in the mind before generating visual aids. Wrap your text reasoning with <think></think> tokens, and wrap your final conclusion with <answer></answer> tokens. Provide your final conclusion clearly in the format of '<answer>Final Answer: <answer here></answer>'.'''
+    else:
+        system_prompt = '''You are an AI reasoning assistant capable of analyzing spatial arrangements and visual content. Analyze the provided images and question carefully, then provide your answer clearly in the format of '<answer>Your Answer</answer>'.'''
+
+    # Load input data
+    print(f"Loading input data from: {args.input_file}")
+    with open(args.input_file, 'r', encoding='utf-8') as f:
+        samples = [json.loads(line) for line in f]
+
+    print(f"Loaded {len(samples)} samples")
+    print(f"CoT mode: {'Enabled' if args.enable_cot else 'Disabled'}")
+
+    # Process samples
+    success_count = 0
+
+    # Create output directory for output file
+    output_dir = os.path.dirname(args.output_file)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
+    # Open output file for writing incrementally
+    with open(args.output_file, 'w', encoding='utf-8') as f_out:
+        for i, sample in enumerate(tqdm(samples, desc="Processing samples")):
+            print(f"\n{'='*80}")
+            print(f"Processing sample {i+1}/{len(samples)}: {sample.get('id', 'unknown')}")
+            print(f"Question: {sample.get('question', '')[:100]}...")
+
+            # Choose processing function based on CoT mode
+            if args.enable_cot:
+                result = process_sample_cot(
+                    sample=sample,
+                    inferencer=inferencer,
+                    image_base_dir=args.image_base_dir,
+                    output_dir=args.output_dir,
+                    inference_hyper=inference_hyper,
+                    system_prompt=system_prompt,
+                    max_iterations=args.max_cot_iterations,
+                )
+            else:
+                result = process_sample_simple(
+                    sample=sample,
+                    inferencer=inferencer,
+                    image_base_dir=args.image_base_dir,
+                    inference_hyper=inference_hyper,
+                    system_prompt=system_prompt,
+                )
+
+            if result['success']:
+                success_count += 1
+                print(f"✓ Success - Predicted: {result['answer']}")
+                print(f"  Ground truth: {result['gt_answer']}")
+                if args.enable_cot:
+                    print(f"  Generated {len(result.get('generated_images', []))} images")
+                    print(f"  Reasoning steps: {len(result.get('reasoning_steps', []))}")
+            else:
+                print(f"✗ Failed - Error: {result['error']}")
+
+            # Write result to file immediately
+            # Remove generated_images and reasoning_steps from JSONL for simplicity
+            output_result = {
+                'id': result['id'],
+                'question': result['question'],
+                'gt_answer': result['gt_answer'],
+                'success': result['success'],
+                'error': result['error'],
+                'answer': result['answer'],
+                'full_output': result['full_output'],
+                'num_reasoning_steps': len(result.get('reasoning_steps', [])),
+                'num_generated_images': len(result.get('generated_images', [])),
+                'metadata_path': result.get('metadata_path', None),
+            }
+
+            f_out.write(json.dumps(output_result, ensure_ascii=False) + '\n')
+            f_out.flush()
+
+    # Print summary
+    print(f"\n{'='*80}")
+    print(f"Processing complete!")
+    print(f"Total samples: {len(samples)}")
+    print(f"Successful: {success_count}")
+    print(f"Failed: {len(samples) - success_count}")
+    print(f"Success rate: {success_count / len(samples) * 100:.2f}%")
+    print(f"Results saved to: {args.output_file}")
+    if args.enable_cot:
+        print(f"Generated images and metadata saved to: {args.output_dir}")
+
+
+def main():
+    args = parse_args()
+    _run_bagel_with_args(args)
+
+
+if __name__ == "__main__":
+    main()
