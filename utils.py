@@ -9,7 +9,8 @@ from PIL import Image
 
 ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.IGNORECASE | re.DOTALL)
 FINAL_ANSWER_RE = re.compile(r"Final Answer:\s*(.*?)(?:\n|$)", re.IGNORECASE)
-OPT_LINE_RE = re.compile(r"^\s*([A-Z])\s*[\.\)]\s*(.+?)\s*$")
+# 选项行：支持 `A. foo` / `A) foo` / `A: foo` / `A：foo`
+OPT_LINE_RE = re.compile(r"^\s*([A-Z])\s*[\.\):：]\s*(.+?)\s*$")
 IMG_KEY_RE = re.compile(r"^image_(\d+)$")
 
 
@@ -75,13 +76,40 @@ def parse_options_from_question(question: Optional[str]) -> Dict[str, str]:
     opts: Dict[str, str] = {}
     if not question:
         return opts
-    for line in str(question).splitlines():
+    text = str(question)
+
+    # 逐行解析：典型格式如
+    # A. foo
+    # B) bar
+    # C: baz
+    for line in text.splitlines():
         m = OPT_LINE_RE.match(line)
         if m:
             key = m.group(1).upper()
             value = m.group(2).strip()
             if key and value:
                 opts[key] = value
+
+    # 若逐行未解析出选项，则兼容一行内写法：
+    # "... Options: A: foo, B: bar, C: baz, D: qux"
+    if not opts:
+        # 捕获从 "Options:" 之后到文本结束的部分
+        m = re.search(r"Options?:\s*(.*)", text, re.IGNORECASE | re.DOTALL)
+        if m:
+            tail = m.group(1).strip()
+            # 使用正则在整段文本中依次提取
+            # 形如 "A: ...", "B. ...", "C) ..." 的选项，
+            # 每个选项的内容一直延伸到下一个选项字母或文本结束。
+            pattern = re.compile(
+                r"([A-Za-z])\s*[\.\):：]\s*(.*?)(?=(?:[A-Za-z]\s*[\.\):：])|\Z)",
+                re.DOTALL,
+            )
+            for m_opt in pattern.finditer(tail):
+                key = m_opt.group(1).upper()
+                value = m_opt.group(2).strip(" \n\t.,;")
+                if key and value:
+                    opts[key] = value
+
     return opts
 
 
@@ -97,7 +125,8 @@ def guess_letter_from_pred(prediction: Optional[str], options_map: Optional[Dict
     prediction = prediction.strip()
     if len(prediction) == 1 and prediction.isalpha():
         return prediction.upper()
-    m = re.match(r"^\s*([A-Za-z])\s*[\.\)]", prediction)
+    # 开头为 `A.` / `A)` / `A:` / `A：` 等
+    m = re.match(r"^\s*([A-Za-z])\s*[\.\):：]", prediction)
     if m:
         return m.group(1).upper()
     prediction_norm = norm_text(prediction)

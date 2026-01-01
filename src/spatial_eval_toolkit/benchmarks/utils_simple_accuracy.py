@@ -3,19 +3,32 @@
 适用于 MindCube / MMSI-Bench / CrossPoint 等场景：
 - 读取 predictions_jsonl；
 - 使用 task_cfg 中的 gt_field（默认 gt_answer）作为真值；
-- 优先使用 predicted_answer，其次回退到 answer+extract_answer；
-- 统计字符串 equality accuracy。
+- 根据 eval_type:
+  - eval_type == \"choice\": 使用统一的多选题评估（字母提取 + 选项解析）；
+  - 其他情况：使用字符串 equality accuracy。
 """
 
 from typing import Any, Dict
 
+from evaluate import evaluate_choice_multi
 from utils import extract_answer, load_jsonl
 
 
 def evaluate_simple_accuracy(task_cfg: Dict[str, Any], predictions_jsonl: str) -> Dict[str, Any]:
     gt_field = task_cfg.get("gt_field", "gt_answer")
     pred_field = task_cfg.get("pred_field", "predicted_answer")
+    eval_type = task_cfg.get("eval_type", "").lower()
 
+    # 多选题：复用 evaluate_choice_multi 的逻辑，避免 "B: Back" 这类答案被误判为错误
+    if eval_type == "choice":
+        question_field = task_cfg.get("question_field", "question")
+        return evaluate_choice_multi(
+            [predictions_jsonl],
+            gt_field=gt_field,
+            question_field=question_field,
+        )
+
+    # 默认：字符串相等比较
     total = 0
     correct = 0
 
@@ -42,4 +55,3 @@ def evaluate_simple_accuracy(task_cfg: Dict[str, Any], predictions_jsonl: str) -
         "correct": correct,
         "accuracy": accuracy,
     }
-

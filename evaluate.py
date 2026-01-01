@@ -10,7 +10,10 @@ def evaluate_choice(results_jsonl_path, gt_field="gt_answer", question_field="qu
         for line in f:
             item = json.loads(line)
             total += 1
-            pred_raw = item.get("answer", "")
+            # 优先使用 predicted_answer，兼容部分引擎的输出约定
+            pred_raw = item.get("predicted_answer")
+            if pred_raw is None:
+                pred_raw = item.get("answer", "")
             pred_extracted = extract_answer(pred_raw)
             gt_letter = str(item.get(gt_field, "")).strip().upper()
             q = item.get(question_field, "")
