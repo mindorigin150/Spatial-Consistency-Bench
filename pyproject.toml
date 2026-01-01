@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spatial-eval-toolkit"
+version = "0.1.0"
+description = "Unified spatial reasoning evaluation toolkit for Spatial-Consistency-Bench, MindCube, MMSI-Bench and CrossPoint."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Spatial Eval Toolkit Contributors" }
+]
+dependencies = [
+  "tqdm",
+  "PyYAML",
+  "Pillow",
+]
+
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Operating System :: OS Independent",
+]
+
+[project.optional-dependencies]
+# 这里不强行绑定具体版本，只做占位提示：
+vllm = ["vllm"]
+bagel = [
+  "torch",
+  "accelerate",
+]
+
+[project.urls]
+Homepage = "https://github.com/your-org/spatial-eval-toolkit"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[project.scripts]
+spatial-eval = "spatial_eval_toolkit.cli:main"
+
