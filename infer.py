@@ -7,6 +7,7 @@ Supports full Chain-of-Thought reasoning with interleaved text and image generat
 """
 
 import os
+import sys
 import json
 import argparse
 from typing import List, Dict, Any
@@ -16,6 +17,27 @@ import re
 from PIL import Image
 import torch
 from accelerate import infer_auto_device_map, load_checkpoint_and_dispatch, init_empty_weights
+
+
+# -----------------------------------------------------------------------------
+# Bagel-Zebra-CoT 子模块路径注入
+# -----------------------------------------------------------------------------
+#
+# 原始脚本位于 Bagel 官方仓库根目录，可以直接使用形如
+# `from data.transforms import ImageTransform` 的相对导入。
+# 现在我们将脚本放在当前评测工具仓库根目录，通过 git submodule
+# 引入官方仓库 `Bagel-Zebra-CoT/`。这里在运行时把该子模块根目录
+# 加入到 sys.path 中，使得后续 `data.*` / `modeling.*` / `inferencer`
+# 等导入仍然指向官方实现。
+#
+# 这样做的好处是：
+# - 不需要复制 Bagel 的源码，只依赖 submodule；
+# - 当子模块更新时，这里无需改动即可复用最新实现。
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+BAGEL_ROOT = os.path.join(PROJECT_ROOT, "Bagel-Zebra-CoT")
+if os.path.isdir(BAGEL_ROOT) and BAGEL_ROOT not in sys.path:
+    sys.path.insert(0, BAGEL_ROOT)
+
 
 from data.transforms import ImageTransform
 from data.data_utils import add_special_tokens
@@ -43,8 +65,8 @@ def parse_args():
                         help='Directory to save generated images and metadata')
     parser.add_argument('--checkpoint_file', type=str, default='model_bf16.safetensors',
                         help='Checkpoint file name (default: model_bf16.safetensors)')
-    parser.add_argument('--max_mem_per_gpu', type=str, default='80GiB',
-                        help='Maximum memory per GPU (default: 80GiB)')
+    parser.add_argument('--max_mem_per_gpu', type=str, default='48GiB',
+                        help='Maximum memory per GPU (default: 48GiB)')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed for reproducibility')
 
@@ -71,6 +93,10 @@ def parse_args():
                         help='CFG renorm min')
     parser.add_argument('--cfg_renorm_type', type=str, default='text_channel',
                         help='CFG renorm type')
+
+    # Logging
+    parser.add_argument('--quiet', action='store_true',
+                        help='Do not print per-sample details, only summary')
 
     return parser.parse_args()
 
@@ -480,6 +506,7 @@ def run_bagel_inference(
     timestep_shift: float = 3.0,
     cfg_renorm_min: float = 0.0,
     cfg_renorm_type: str = "text_channel",
+    verbose: bool = True,
 ) -> None:
     """供外部（如 engines.py）调用的 Bagel 批量推理入口。"""
     args = argparse.Namespace(
@@ -502,11 +529,14 @@ def run_bagel_inference(
         timestep_shift=timestep_shift,
         cfg_renorm_min=cfg_renorm_min,
         cfg_renorm_type=cfg_renorm_type,
+        verbose=verbose,
+        quiet=not verbose,
     )
     _run_bagel_with_args(args)
 
 
 def _run_bagel_with_args(args) -> None:
+    verbose = getattr(args, "verbose", not getattr(args, "quiet", False))
     # Set random seed
     import random
     import numpy as np
@@ -565,6 +595,8 @@ def _run_bagel_with_args(args) -> None:
 
     # Process samples
     success_count = 0
+    correct_count = 0
+    evaluated_count = 0
 
     # Create output directory for output file
     output_dir = os.path.dirname(args.output_file)
@@ -574,9 +606,10 @@ def _run_bagel_with_args(args) -> None:
     # Open output file for writing incrementally
     with open(args.output_file, 'w', encoding='utf-8') as f_out:
         for i, sample in enumerate(tqdm(samples, desc="Processing samples")):
-            print(f"\n{'='*80}")
-            print(f"Processing sample {i+1}/{len(samples)}: {sample.get('id', 'unknown')}")
-            print(f"Question: {sample.get('question', '')[:100]}...")
+            if verbose:
+                print(f"\n{'='*80}")
+                print(f"Processing sample {i+1}/{len(samples)}: {sample.get('id', 'unknown')}")
+                print(f"Question: {sample.get('question', '')[:100]}...")
 
             # Choose processing function based on CoT mode
             if args.enable_cot:
@@ -600,13 +633,31 @@ def _run_bagel_with_args(args) -> None:
 
             if result['success']:
                 success_count += 1
-                print(f"✓ Success - Predicted: {result['answer']}")
-                print(f"  Ground truth: {result['gt_answer']}")
-                if args.enable_cot:
-                    print(f"  Generated {len(result.get('generated_images', []))} images")
-                    print(f"  Reasoning steps: {len(result.get('reasoning_steps', []))}")
+
+                gt = result.get('gt_answer')
+                pred = result.get('answer')
+                has_gt = gt not in (None, "")
+                is_correct = False
+
+                if has_gt and pred not in (None, ""):
+                    evaluated_count += 1
+                    if str(pred).strip() == str(gt).strip():
+                        is_correct = True
+                        correct_count += 1
+
+                if verbose:
+                    status = "✓ Inference OK"
+                    if has_gt:
+                        status += " | Correct" if is_correct else " | Wrong"
+
+                    print(f"{status} - Predicted: {pred}")
+                    print(f"  Ground truth: {gt}")
+                    if args.enable_cot:
+                        print(f"  Generated {len(result.get('generated_images', []))} images")
+                        print(f"  Reasoning steps: {len(result.get('reasoning_steps', []))}")
             else:
-                print(f"✗ Failed - Error: {result['error']}")
+                if verbose:
+                    print(f"✗ Failed - Error: {result['error']}")
 
             # Write result to file immediately
             # Remove generated_images and reasoning_steps from JSONL for simplicity
@@ -630,9 +681,14 @@ def _run_bagel_with_args(args) -> None:
     print(f"\n{'='*80}")
     print(f"Processing complete!")
     print(f"Total samples: {len(samples)}")
-    print(f"Successful: {success_count}")
-    print(f"Failed: {len(samples) - success_count}")
-    print(f"Success rate: {success_count / len(samples) * 100:.2f}%")
+    print(f"Successful inference: {success_count}")
+    print(f"Failed inference: {len(samples) - success_count}")
+    print(f"Inference success rate: {success_count / len(samples) * 100:.2f}%")
+    if evaluated_count > 0:
+        accuracy = correct_count / evaluated_count * 100
+        print(f"Evaluated samples (with gt_answer): {evaluated_count}")
+        print(f"Correct answers: {correct_count}")
+        print(f"Accuracy: {accuracy:.2f}%")
     print(f"Results saved to: {args.output_file}")
     if args.enable_cot:
         print(f"Generated images and metadata saved to: {args.output_dir}")
