@@ -224,7 +224,12 @@ def main() -> None:
         adapter.prepare_inputs(task_cfg, output_jsonl=input_jsonl)
 
         # 2) 推理：写预测 JSONL（按 mode 区分，避免不同模式覆盖）
-        pred_task_name = f"{task_name}_{mode}"
+        # 若 task_name 已经带上了模式后缀（如 *_ffr），则不再重复追加
+        suffix = f"_{mode}"
+        if task_name.endswith(suffix):
+            pred_task_name = task_name
+        else:
+            pred_task_name = f"{task_name}{suffix}"
         pred_jsonl = build_task_output_path(
             outputs_root=args.outputs_dir,
             model_name=model_name,
@@ -239,6 +244,14 @@ def main() -> None:
             if args.engine == "bagel":
                 # 将 Bagel 数据并行配置从 CLI 传入引擎
                 extra["num_workers"] = args.bagel_num_workers
+                # 统一 Bagel 生成图片/元数据的输出目录到 outputs-dir 体系下
+                # 路径示例：data/outputs/<model_name>/<benchmark>/<task_name>_<mode>_images/
+                extra["output_dir"] = os.path.join(
+                    args.outputs_dir,
+                    model_name,
+                    benchmark,
+                    f"{pred_task_name}_images",
+                )
             run_inference(
                 engine=args.engine,
                 model_config=model_config,
