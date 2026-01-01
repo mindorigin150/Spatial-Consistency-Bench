@@ -3,7 +3,7 @@ defaults:
   mode: raw_qa
   benchmark: spatial_consistency
   # 图片根目录，建议使用相对路径 + CLI 的 --data-root 控制
-  image_root: /run/determined/NAS1/public/lixinyuan/interleaved-co3d
+  image_root: /interleaved-co3d
 
 tasks:
   - name: camera_pose

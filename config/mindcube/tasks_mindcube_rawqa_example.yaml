@@ -1,0 +1,20 @@
+defaults:
+  mode: raw_qa
+  benchmark: mindcube
+  # 推荐：通过 --data-root 控制真实数据根目录，
+  # 这里使用相对路径示意 MindCube 仓库下的数据位置
+  image_root: /Spatial-Consistency-Bench/MindCube/data
+
+tasks:
+  - name: mindcube_rawqa
+    benchmark: mindcube
+    # MindCube 适配器读取 input_path / input_paths
+    input_path: MindCube/data/prompts/general/MindCube_train_raw_qa.jsonl
+    # 如果有多份切分数据，也可以写成：
+    # input_paths:
+    #   - MindCube/data/jsonl/rotation_test_part1.jsonl
+    #   - MindCube/data/jsonl/rotation_test_part2.jsonl
+    eval_type: choice
+    question_field: question       # 若原始字段名不同，可在这里换成原名
+    gt_field: gt_answer            # 同上
+
