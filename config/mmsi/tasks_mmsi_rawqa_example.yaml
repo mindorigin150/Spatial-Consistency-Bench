@@ -1,0 +1,15 @@
+defaults:
+  mode: raw_qa
+  benchmark: mmsi_bench
+  image_root: /home/lixinyuan/projects/spatial/bench/Spatial-Consistency-Bench/MMSI-Bench/data/images
+
+tasks:
+  - name: mmsi_rawqa
+    benchmark: mmsi_bench
+    # MMSI 适配器同样读取 input_path / input_paths
+    input_path: /home/lixinyuan/projects/spatial/bench/Spatial-Consistency-Bench/MMSI-Bench/data/mmsi_bench.jsonl
+    # 或者使用 input_paths: [ ... ] 的形式
+    eval_type: choice
+    question_field: question
+    gt_field: gt_answer
+
