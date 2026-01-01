@@ -2,108 +2,262 @@
 import argparse
 import json
 import os
+from typing import Any, Dict, List, Tuple
 
 from vllm import LLM
 
+from benchmarks import get_adapter
 from engines import run_inference
-from utils import discover_input_files, ensure_dir
-from evaluate import evaluate_choice_multi
+from utils import (
+    build_benchmark_results_path,
+    build_task_output_path,
+    ensure_dir,
+)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", type=str, required=True)
-    ap.add_argument("--tasks", type=str, default="tasks.yaml")
-    ap.add_argument("--results-dir", type=str, default="results")
-    ap.add_argument("--mode", type=str, choices=["ffr", "raw_qa"])
+def _parse_csv_arg(value: str | None) -> List[str]:
+    if not value:
+        return []
+    return [v.strip() for v in value.split(",") if v.strip()]
+
+
+def _load_tasks(tasks_path: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    import yaml
+
+    with open(tasks_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+
+    defaults: Dict[str, Any] = cfg.get("defaults", {}) or {}
+    raw_tasks = cfg.get("tasks", []) or []
+
+    tasks: List[Dict[str, Any]] = []
+    for t in raw_tasks:
+        merged = dict(defaults)
+        merged.update(t or {})
+        if "name" not in merged:
+            raise ValueError(f"Task missing 'name': {t!r}")
+        if "benchmark" not in merged:
+            raise ValueError(f"Task {merged['name']!r} missing 'benchmark'")
+        tasks.append(merged)
+    return defaults, tasks
+
+
+def _apply_data_root(tasks: List[Dict[str, Any]], data_root: str) -> None:
+    if not data_root:
+        return
+    for task in tasks:
+        for key in ("input_path", "image_root", "file_root"):
+            if key in task and isinstance(task[key], str):
+                path = task[key]
+                if path and not os.path.isabs(path):
+                    task[key] = os.path.join(data_root, path)
+        for key in ("input_paths", "test_files"):
+            if key in task and isinstance(task[key], list):
+                new_list = []
+                for path in task[key]:
+                    if isinstance(path, str) and path and not os.path.isabs(path):
+                        new_list.append(os.path.join(data_root, path))
+                    else:
+                        new_list.append(path)
+                task[key] = new_list
+
+
+def _filter_tasks(
+    tasks: List[Dict[str, Any]],
+    benchmark_filter: List[str],
+    task_filter: List[str],
+) -> List[Dict[str, Any]]:
+    if benchmark_filter:
+        tasks = [t for t in tasks if t.get("benchmark") in benchmark_filter]
+    if task_filter:
+        selected: List[Dict[str, Any]] = []
+        for t in tasks:
+            name = str(t.get("name", ""))
+            if any(f in name for f in task_filter):
+                selected.append(t)
+        tasks = selected
+    return tasks
+
+
+def _build_model_config(args: argparse.Namespace) -> Dict[str, Any]:
+    model_name = args.model
+    if args.engine == "vllm":
+        llm = LLM(
+            model=model_name,
+            trust_remote_code=True,
+            tensor_parallel_size=args.tensor_parallel_size,
+            max_model_len=65536,
+            dtype="bfloat16",
+            gpu_memory_utilization=0.9,
+            mm_processor_cache_gb=0,
+            enforce_eager=True,
+        )
+        return {
+            "llm": llm,
+            "model": model_name,
+            "batch_size": args.batch_size,
+            "temperature": args.temperature,
+            "max_tokens": args.max_tokens,
+        }
+    if args.engine == "bagel":
+        return {
+            "model_path": model_name,
+        }
+    raise ValueError(f"Unknown engine: {args.engine!r}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="统一多 benchmark / 多引擎的评测入口脚本")
+    # 模型与引擎
+    ap.add_argument("--model", type=str, required=True, help="模型路径或标识")
+    ap.add_argument(
+        "--engine",
+        type=str,
+        default="vllm",
+        choices=["vllm", "bagel"],
+        help="推理引擎类型（默认 vllm）",
+    )
+    # 任务与配置
+    ap.add_argument("--tasks", type=str, default="tasks.yaml", help="任务配置文件路径")
+    ap.add_argument(
+        "--benchmark-filter",
+        type=str,
+        default=None,
+        help="仅运行指定 benchmark，逗号分隔，如 'spatial_consistency,mindcube'",
+    )
+    ap.add_argument(
+        "--task-filter",
+        type=str,
+        default=None,
+        help="仅运行名称包含给定子串的任务，逗号分隔",
+    )
+    ap.add_argument(
+        "--data-root",
+        type=str,
+        default="",
+        help="数据根目录，用于为 tasks.yaml 中的相对路径补前缀",
+    )
+    # 输出目录
+    ap.add_argument(
+        "--outputs-dir",
+        type=str,
+        default="data/outputs",
+        help="统一细粒度输出目录根（默认 data/outputs）",
+    )
+    ap.add_argument(
+        "--results-dir",
+        type=str,
+        default="data/results",
+        help="统一汇总结果目录根（默认 data/results）",
+    )
+    # 推理与模式（兼容旧参数）
+    ap.add_argument(
+        "--mode",
+        type=str,
+        choices=["ffr", "raw_qa"],
+        help="推理模式，默认从 tasks.yaml 的 defaults.mode 读取",
+    )
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--tensor-parallel-size", type=int, default=1)
-    ap.add_argument("--force", action="store_true")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="若指定，则无视已有输出文件，强制重新推理",
+    )
     args = ap.parse_args()
 
-    import yaml
-    with open(args.tasks, "r") as f:
-        cfg = yaml.safe_load(f)
+    defaults, tasks = _load_tasks(args.tasks)
+    _apply_data_root(tasks, args.data_root)
 
-    defaults = cfg.get("defaults", {})
-    tasks = cfg.get("tasks", [])
-    mode = args.mode or defaults.get("mode", "raw_qa")
+    benchmark_filter = _parse_csv_arg(args.benchmark_filter)
+    task_filter = _parse_csv_arg(args.task_filter)
+    tasks = _filter_tasks(tasks, benchmark_filter, task_filter)
+    if not tasks:
+        raise SystemExit("No tasks to run after applying filters.")
 
-    llm = LLM(
-        model=args.model,
-        trust_remote_code=True,
-        tensor_parallel_size=args.tensor_parallel_size,
-        max_model_len=65536,
-        dtype="bfloat16",
-        gpu_memory_utilization=0.9,
-        mm_processor_cache_gb=0,
-        enforce_eager=True,
-        # compilation_config={"level": 0, "use_inductor": False, "use_cudagraph": False},
-    )
-    model_config = {
-        "llm": llm,
-        "model": args.model,
-        "batch_size": args.batch_size,
-        "temperature": args.temperature,
-        "max_tokens": args.max_tokens,
-    }
+    global_mode = args.mode or defaults.get("mode", "raw_qa")
     model_name = args.model.strip("/").split("/")[-1]
+    model_config = _build_model_config(args)
 
-    summary = {}
+    summaries: Dict[str, Dict[str, Any]] = {}
 
-    for t in tasks:
-        name = t["name"]
-        input_files = discover_input_files(t)
-        image_root = t.get("image_root", defaults.get("image_root"))
-        eval_type = t.get("eval_type", "choice")
-        question_field = t.get("question_field", "question")
-        gt_field = t.get("gt_field", "gt_answer")
+    for task_cfg in tasks:
+        task_name = task_cfg["name"]
+        benchmark = task_cfg.get("benchmark")
+        mode = task_cfg.get("mode", global_mode)
+        image_root = task_cfg.get("image_root", defaults.get("image_root"))
 
-        raw_dir = os.path.join(args.results_dir, model_name, "raw")
-        metrics_dir = os.path.join(args.results_dir, model_name, "metrics")
-        ensure_dir(raw_dir); ensure_dir(metrics_dir)
+        adapter = get_adapter(benchmark)
 
-        # 逐文件推理，生成多个 raw 部分文件
-        raw_parts = []
-        for idx, qfile in enumerate(input_files):
-            base = os.path.splitext(os.path.basename(qfile))[0]
-            raw_out = os.path.join(raw_dir, f"{name}_{mode}_{idx:02d}_{base}.jsonl")
-            raw_parts.append(raw_out)
-            if not os.path.exists(raw_out) or args.force:
-                print(f"[Run] {name} part {idx}: {qfile}")
-                run_inference(
-                    engine="vllm",
-                    model_config=model_config,
-                    input_jsonl=qfile,
-                    output_jsonl=raw_out,
-                    mode=mode,
-                    image_root=image_root,
-                    extra_args={
-                        "question_field": question_field,
-                    },
-                )
-            else:
-                print(f"[Skip] exists: {raw_out}")
+        # 1) 准备统一输入 JSONL
+        input_jsonl = build_task_output_path(
+            outputs_root=args.outputs_dir,
+            model_name=model_name,
+            benchmark=benchmark,
+            task_name=f"{task_name}_inputs",
+        )
+        print(f"[Prepare] {benchmark}/{task_name} -> {input_jsonl}")
+        adapter.prepare_inputs(task_cfg, output_jsonl=input_jsonl)
 
-        # 聚合评测
-        print(f"[Eval] {name} (parts={len(raw_parts)})")
-        if eval_type == "choice":
-            metrics = evaluate_choice_multi(raw_parts, gt_field=gt_field, question_field=question_field)
+        # 2) 推理：写预测 JSONL
+        pred_jsonl = build_task_output_path(
+            outputs_root=args.outputs_dir,
+            model_name=model_name,
+            benchmark=benchmark,
+            task_name=task_name,
+        )
+        if args.force or not os.path.exists(pred_jsonl):
+            print(f"[Run] {benchmark}/{task_name} -> {pred_jsonl}")
+            run_inference(
+                engine=args.engine,
+                model_config=model_config,
+                input_jsonl=input_jsonl,
+                output_jsonl=pred_jsonl,
+                image_root=image_root,
+                mode=mode,
+                extra_args={
+                    "question_field": task_cfg.get("question_field", "question"),
+                },
+            )
         else:
-            metrics = evaluate_choice_multi(raw_parts, gt_field=gt_field, question_field=question_field)
+            print(f"[Skip] predictions exists: {pred_jsonl}")
 
-        metrics_out = os.path.join(metrics_dir, f"{name}_{mode}.json")
-        with open(metrics_out, "w") as mf:
-            json.dump(metrics, mf, indent=2, ensure_ascii=False)
+        # 3) 评估并写入汇总结构
+        summary = summaries.setdefault(
+            benchmark,
+            {
+                "benchmark": benchmark,
+                "model": model_name,
+                "tasks": {},
+            },
+        )
+        print(f"[Eval] {benchmark}/{task_name}")
+        adapter.evaluate_outputs(task_cfg, predictions_jsonl=pred_jsonl, summary_dict=summary)
 
-        summary[name] = metrics
+    # 4) 每个 benchmark 单独写 summary JSON
+    for benchmark, summary in summaries.items():
+        tasks_info = summary.get("tasks", {})
+        scores = []
+        for info in tasks_info.values():
+            score = info.get("score")
+            if isinstance(score, (int, float)):
+                scores.append(float(score))
+        if scores:
+            summary.setdefault("overall", {})
+            summary["overall"]["avg_score"] = sum(scores) / len(scores)
 
-    summary_out = os.path.join(args.results_dir, model_name, f"summary_{mode}.json")
-    with open(summary_out, "w") as sf:
-        json.dump(summary, sf, indent=2, ensure_ascii=False)
-    print(f"Summary -> {summary_out}")
+        out_path = build_benchmark_results_path(
+            results_root=args.results_dir,
+            model_name=model_name,
+            benchmark=benchmark,
+        )
+        ensure_dir(os.path.dirname(out_path))
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False)
+        print(f"[Summary] {benchmark} -> {out_path}")
+
 
 if __name__ == "__main__":
     main()
