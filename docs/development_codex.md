@@ -389,6 +389,26 @@ python run_benchmark.py \
   - `evaluate.py`：
     - 继续通过 `extract_answer` 使用统一的答案解析逻辑，行为在原有基础上做了「向后兼容的增强」：额外支持 `Final Answer:` 模式。
 
+- Phase 2（进行中 → 初版完成）
+  - 新增 `engines.py`：
+    - 定义统一的引擎调度入口 `run_inference(engine, model_config, input_jsonl, output_jsonl, image_root, mode, extra_args)`。
+    - 提供简单的引擎注册表 `ENGINES` 以及 `register_engine`，便于后续扩展更多引擎类型。
+    - 实现 `vllm_engine`：
+      - 从原 `run_benchmark.py` 中抽取并重组 vLLM 推理主循环（包括多图 prompt 构造、批量生成、进度条展示等）。
+      - 要求外部通过 `model_config["llm"]` 传入已初始化的 `vllm.LLM` 实例，从而避免在每个任务/文件内重复加载模型。
+    - 实现 `bagel_engine`：
+      - 通过调用新抽出的 `infer.run_bagel_inference(...)` 完成 Bagel 推理。
+      - 支持通过 `model_config` / `extra_args` 覆盖 Bagel 相关推理超参（如 `num_gpus`、`enable_cot` 等）。
+  - 重构 `run_benchmark.py`：
+    - 删除脚本内与 prompt / vLLM 推理相关的函数与常量（`THINKING_SYSTEM_PROMPT`、`RAW_QA_SYSTEM_PROMPT`、`build_prompt`、`infer_file`），改为统一调用 `run_inference(engine="vllm", ...)`。
+    - 仍在脚本内部构造一次 `LLM(...)` 实例，并通过 `model_config` 传入引擎层，以保持性能与现有 CLI 行为不变。
+    - 任务循环与评估流程保持不变，输出仍写入 `results/<model>/{raw,metrics}` 与 `summary_*.json`，尚未切换到 `data/` 目录结构（将在后续 Phase 中完成）。
+  - 重构 `infer.py`：
+    - 抽出可复用的核心函数 `run_bagel_inference(...)`，接受显式参数（模型路径、输入/输出 JSONL、图片根目录以及推理超参），内部通过构造 `argparse.Namespace` 与 `_run_bagel_with_args` 复用原本 CLI 逻辑。
+    - 将原 `main()` 的主体流程迁移到 `_run_bagel_with_args(args)`，并让 CLI `main()` 仅负责 `parse_args()` 与调用该核心函数，从而保证：
+      - 现有命令行调用方式完全兼容（`python infer.py ...`）。
+      - 引擎层可以直接从 Python 代码中调用 `run_bagel_inference` 进行推理。
+
 - 验证说明
   - 目前已通过 `python -m compileall .` 对仓库进行语法级检查，确保重构后的脚本至少在导入与编译阶段无错误。
   - 尚未在本环境中跑完整的 Spatial-Consistency benchmark 实验；建议在你本地按原有命令（如 `bash run.sh` 或 `python run_benchmark.py ...`）跑一个小任务做 sanity check，确认数值表现与预期一致。
