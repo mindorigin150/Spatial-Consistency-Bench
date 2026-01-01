@@ -6,7 +6,7 @@ defaults:
   image_root: /interleaved-co3d
 
 tasks:
-  - name: camera_pose
+  - name: camera_pose_rawqa
     benchmark: spatial_consistency
     # Spatial-Consistency 适配器优先使用 test_files / file_root
     test_files:
@@ -18,7 +18,7 @@ tasks:
     question_field: question
     gt_field: gt_answer
 
-  - name: view_synthesis
+  - name: view_synthesis_rawqa
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/jsonl/view_synthesis_test_1.jsonl
@@ -26,7 +26,7 @@ tasks:
     question_field: question
     gt_field: gt_answer
 
-  - name: point_matching
+  - name: point_matching_rawqa
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/jsonl/point_matching_test_1.jsonl
@@ -34,7 +34,7 @@ tasks:
     question_field: question
     gt_field: gt_answer
 
-  - name: depth_estimation
+  - name: depth_estimation_rawqa
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/jsonl/depth_estimation_test_1.jsonl
@@ -42,7 +42,7 @@ tasks:
     question_field: question
     gt_field: gt_answer
 
-  - name: identity_matching
+  - name: identity_matching_rawqa
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/jsonl/identity_matching_test_1.jsonl

@@ -1,0 +1,54 @@
+defaults:
+  # 统一推理模式（可选：raw_qa / ffr），也可以在单个 task 覆盖
+  mode: ffr
+  benchmark: spatial_consistency
+  # 图片根目录，建议使用相对路径 + CLI 的 --data-root 控制
+  image_root: /interleaved-co3d
+
+tasks:
+  - name: camera_pose_ffr
+    benchmark: spatial_consistency
+    # Spatial-Consistency 适配器优先使用 test_files / file_root
+    test_files:
+      - data/spatial_consistency/jsonl/camera_pose_test_1.jsonl
+      - data/spatial_consistency/jsonl/camera_pose_test_2.jsonl
+    # 若某个 task 图片根目录不同，可在这里覆盖
+    # image_root: data/spatial_consistency/images
+    eval_type: choice
+    question_field: question
+    gt_field: gt_answer
+
+  - name: view_synthesis_ffr
+    benchmark: spatial_consistency
+    test_files:
+      - data/spatial_consistency/jsonl/view_synthesis_test_1.jsonl
+    eval_type: choice
+    question_field: question
+    gt_field: gt_answer
+
+  - name: point_matching_ffr
+    benchmark: spatial_consistency
+    test_files:
+      - data/spatial_consistency/jsonl/point_matching_test_1.jsonl
+    eval_type: choice
+    question_field: question
+    gt_field: gt_answer
+
+  - name: depth_estimation_ffr
+    benchmark: spatial_consistency
+    test_files:
+      - data/spatial_consistency/jsonl/depth_estimation_test_1.jsonl
+    eval_type: choice
+    question_field: question
+    gt_field: gt_answer
+
+  - name: identity_matching_ffr
+    benchmark: spatial_consistency
+    test_files:
+      - data/spatial_consistency/jsonl/identity_matching_test_1.jsonl
+      - data/spatial_consistency/jsonl/identity_matching_test_2.jsonl
+      - data/spatial_consistency/jsonl/identity_matching_test_3.jsonl
+    eval_type: choice
+    question_field: question
+    gt_field: gt_answer
+
