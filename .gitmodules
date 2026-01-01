@@ -1,0 +1,9 @@
+[submodule "MMSI-Bench"]
+	path = MMSI-Bench
+	url = git@github.com:InternRobotics/MMSI-Bench.git
+[submodule "MindCube"]
+	path = MindCube
+	url = git@github.com:mll-lab-nu/MindCube.git
+[submodule "CrossPoint"]
+	path = CrossPoint
+	url = git@github.com:WangYipu2002/CrossPoint.git
