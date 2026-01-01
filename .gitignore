@@ -2,3 +2,6 @@ __pycache__/
 results/
 *.egg-info/
 data/
+# 只上传配置文件模板
+config/**/*.yaml
+!config/**/*_example.yaml
