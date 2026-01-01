@@ -4,6 +4,7 @@
 后续可根据 CrossPoint 原仓库提供的 metric 进一步细化。
 """
 
+import os
 from typing import Any, Dict, Iterable, List
 
 from utils import (
@@ -67,17 +68,94 @@ def evaluate_outputs(
     predictions_jsonl: str,
     summary_dict: Dict[str, Any],
 ) -> None:
-    """CrossPoint 简化版本评估，同样使用字符串 equality accuracy。"""
-    from .utils_simple_accuracy import evaluate_simple_accuracy
+    """
+    CrossPoint 评估：对接原仓库的官方 metric。
 
-    metrics = evaluate_simple_accuracy(task_cfg, predictions_jsonl)
+    实现细节与 src/spatial_eval_toolkit/benchmarks/crosspoint.py 保持一致，
+    便于在未安装包而直接从根目录运行时复用。
+    """
+    # 延迟导入官方脚本
+    from CrossPoint.eval.extract_answers import AnswerExtractor
+    from CrossPoint.eval.calc_score import (
+        calculate_hierarchical_stats,
+        evaluate_coordinate_task,
+        evaluate_letter_task,
+    )
+
+    image_root = task_cfg.get("image_root")
+    if not image_root:
+        raise ValueError("CrossPoint task_cfg 必须提供 'image_root'（原始图片根目录）")
+
+    coord_format = (
+        task_cfg.get("coord_format")
+        or task_cfg.get("coordinate_format")
+        or "absolute"
+    )
+
+    pred_dir = os.path.dirname(predictions_jsonl)
+    pred_base = os.path.splitext(os.path.basename(predictions_jsonl))[0]
+    eval_path = os.path.join(pred_dir, f"eval_{pred_base}.jsonl")
+
+    def _iter_eval_records() -> Iterable[Dict[str, Any]]:
+        idx_counter = 0
+        for item in load_jsonl(predictions_jsonl):
+            if "gt_answer" not in item:
+                continue
+            rec = dict(item)
+            rec["assistant"] = item.get("answer", "")
+            rec["answer"] = item["gt_answer"]
+            if "idx" not in rec:
+                rec["idx"] = idx_counter
+            idx_counter += 1
+            yield rec
+
+    ensure_dir(pred_dir)
+    save_jsonl(eval_path, _iter_eval_records())
+
+    extractor = AnswerExtractor(
+        single_file_path=eval_path,
+        coord_format=coord_format,
+        image_base=image_root,
+    )
+    extractor.run()
+
+    if not extractor.results:
+        metrics: Dict[str, Any] = {
+            "overall_accuracy": 0.0,
+            "total": 0,
+            "correct": 0,
+            "stats": {},
+        }
+    else:
+        _model_name, model_results = next(iter(extractor.results.items()))
+        processed_results = []
+        for item in model_results:
+            task_type = item.get("type", "")
+            if task_type in ["Fine-grained Grounding", "Correspondence-Pointing", "Level 1", "Level 4"]:
+                res = evaluate_coordinate_task(item)
+            else:
+                res = evaluate_letter_task(item)
+            processed_results.append(res)
+
+        stats = calculate_hierarchical_stats(processed_results)
+        overall = stats.get("Overall", {})
+        total = overall.get("total", 0)
+        correct = overall.get("correct", 0)
+        overall_acc = float(correct) / float(total) if total else 0.0
+
+        metrics = {
+            "overall_accuracy": overall_acc,
+            "total": total,
+            "correct": correct,
+            "stats": stats,
+        }
+
     task_name = task_cfg.get("name", "crosspoint_task")
-
     tasks = summary_dict.setdefault("tasks", {})
     tasks[task_name] = {
         "metrics": metrics,
-        "primary_metric": "accuracy",
-        "score": float(metrics.get("accuracy", 0.0)),
+        "primary_metric": "overall_accuracy",
+        "score": float(metrics.get("overall_accuracy", 0.0)),
     }
 
 
@@ -89,4 +167,3 @@ register_adapter(
         evaluate=evaluate_outputs,
     ),
 )
-
