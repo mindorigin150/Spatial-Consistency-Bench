@@ -5,7 +5,11 @@ from multiprocessing import get_context
 from typing import Any, Dict, List, Optional
 
 from tqdm import tqdm
-from vllm import SamplingParams
+
+try:  # 可选依赖：仅在使用 vLLM 引擎时才需要
+    from vllm import SamplingParams  # type: ignore[import]
+except Exception:  # noqa: BLE001
+    SamplingParams = None  # type: ignore[assignment]
 
 from .utils import (
     collect_images_from_item,
@@ -177,6 +181,12 @@ def vllm_engine(
     可选：
     - "batch_size"、"temperature"、"max_tokens" 等推理超参。
     """
+    if SamplingParams is None:
+        raise ImportError(
+            "未安装 vllm，无法使用 vLLM 推理引擎。"
+            " 请先安装 vllm（例如 `pip install vllm`），"
+            "或者在 CLI 中选择 `--engine bagel`。"
+        )
     if extra_args is None:
         extra_args = {}
 

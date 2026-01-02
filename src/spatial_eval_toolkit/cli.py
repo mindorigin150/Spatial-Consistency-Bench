@@ -15,7 +15,10 @@ import json
 import os
 from typing import Any, Dict, List, Tuple
 
-from vllm import LLM
+try:  # 可选依赖：仅在使用 vLLM 引擎时才需要
+    from vllm import LLM  # type: ignore[import]
+except Exception:  # noqa: BLE001
+    LLM = None  # type: ignore[assignment]
 
 from .benchmarks import get_adapter
 from .engines import run_inference
@@ -93,6 +96,12 @@ def _filter_tasks(
 def _build_model_config(args: argparse.Namespace) -> Dict[str, Any]:
     model_name = args.model
     if args.engine == "vllm":
+        if LLM is None:
+            raise ImportError(
+                "未安装 vllm，无法使用 --engine vllm。"
+                " 请先安装 vllm（例如 `pip install vllm`），"
+                "或者改用 `--engine bagel`。"
+            )
         llm = LLM(
             model=model_name,
             trust_remote_code=True,
