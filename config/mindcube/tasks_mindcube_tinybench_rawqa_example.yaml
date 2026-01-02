@@ -9,7 +9,7 @@ tasks:
   - name: mindcube_tinybench_rawqa
     benchmark: mindcube
     # MindCube 适配器读取 input_path / input_paths
-    input_path: MindCube/data/prompts/general/MindCube_tinybench_raw_qa.jsonl
+    input_path: /Spatial-Consistency-Bench/MindCube/data/prompts/general/MindCube_tinybench_raw_qa.jsonl
     # 如果有多份切分数据，也可以写成：
     # input_paths:
     #   - MindCube/data/jsonl/rotation_test_part1.jsonl
