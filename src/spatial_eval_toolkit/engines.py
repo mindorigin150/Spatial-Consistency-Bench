@@ -347,6 +347,15 @@ def bagel_engine(
             kwargs[key] = model_config[key]
         elif key in extra_args:
             kwargs[key] = extra_args[key]
+
+    # 将 benchmark / 坐标格式信息透传给 Bagel 推理脚本，便于在其中拼接
+    # CrossPoint 专用的坐标输出指令。
+    benchmark = extra_args.get("benchmark")
+    if benchmark:
+        kwargs["benchmark"] = benchmark
+    coord_format = extra_args.get("coord_format") or extra_args.get("coordinate_format")
+    if coord_format:
+        kwargs["coord_format"] = coord_format
             
     if mode == "raw_qa":
         kwargs["enable_cot"] = False

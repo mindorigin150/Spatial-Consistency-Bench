@@ -98,6 +98,12 @@ def parse_args():
     parser.add_argument('--quiet', action='store_true',
                         help='Do not print per-sample details, only summary')
 
+    # Optional metadata for downstream evaluation (e.g., CrossPoint)
+    parser.add_argument('--benchmark', type=str, default=None,
+                        help='Benchmark name (e.g., crosspoint), used for prompt tailoring')
+    parser.add_argument('--coord_format', type=str, default=None,
+                        help='Coordinate format for model outputs (absolute, relative_1000, relative_1)')
+
     return parser.parse_args()
 
 
@@ -514,6 +520,8 @@ def run_bagel_inference(
     timestep_shift: float = 3.0,
     cfg_renorm_min: float = 0.0,
     cfg_renorm_type: str = "text_channel",
+    benchmark: str | None = None,
+    coord_format: str | None = None,
     verbose: bool = True,
 ) -> None:
     """供外部（如 engines.py）调用的 Bagel 批量推理入口。"""
@@ -537,10 +545,42 @@ def run_bagel_inference(
         timestep_shift=timestep_shift,
         cfg_renorm_min=cfg_renorm_min,
         cfg_renorm_type=cfg_renorm_type,
+        benchmark=benchmark,
+        coord_format=coord_format,
         verbose=verbose,
         quiet=not verbose,
     )
     _run_bagel_with_args(args)
+
+
+def _augment_crosspoint_question(
+    question: str,
+    sample: Dict[str, Any],
+    benchmark: str | None,
+    coord_format: str | None,
+) -> str:
+    """Append CrossPoint-specific coordinate output instructions to the question.
+
+    Mirrors the official logic:
+      question = question + ' Output the point coordinates in JSON format.'
+    and adds a brief coordinate-format hint for clarity.
+    """
+    if benchmark != "crosspoint":
+        return question
+
+    item_type = sample.get("type", "")
+    if item_type not in ["Fine-grained Grounding", "Correspondence-Pointing"]:
+        return question
+
+    suffix = " Output the point coordinates in JSON format."
+    fmt = (coord_format or "").strip() or "absolute"
+    if fmt == "relative_1000":
+        suffix += " Use coordinates normalized to the range [0, 1000] (x, y)."
+    elif fmt == "relative_1":
+        suffix += " Use coordinates normalized to the range [0, 1] (x, y)."
+    else:
+        suffix += " Use absolute pixel coordinates (x, y) on the image."
+    return question + suffix
 
 
 def _run_bagel_with_args(args) -> None:
@@ -634,6 +674,16 @@ def _run_bagel_with_args(args) -> None:
                     max_iterations=args.max_cot_iterations,
                 )
             else:
+                # 为 CrossPoint 等任务在 question 上追加坐标输出说明
+                benchmark = getattr(args, "benchmark", None)
+                coord_format = getattr(args, "coord_format", None)
+                if benchmark == "crosspoint":
+                    orig_q = sample.get("question", sample.get("input_prompt", ""))
+                    sample = dict(sample)
+                    sample["question"] = _augment_crosspoint_question(
+                        orig_q, sample, benchmark, coord_format
+                    )
+
                 result = process_sample_simple(
                     sample=sample,
                     inferencer=inferencer,
@@ -675,6 +725,10 @@ def _run_bagel_with_args(args) -> None:
             output_result = {
                 'id': result['id'],
                 'question': result['question'],
+                # 保留用于下游评估的元信息
+                'type': result.get('type'),
+                'level': result.get('level'),
+                'images': result.get('images'),
                 'gt_answer': result['gt_answer'],
                 'success': result['success'],
                 'error': result['error'],
