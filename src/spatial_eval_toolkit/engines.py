@@ -332,6 +332,15 @@ def bagel_engine(
         "image_base_dir": image_base_dir,
     }
 
+    # 断点续跑：resume_from 由 CLI 根据已有输出行数计算后传入
+    resume_from = int(
+        extra_args.get(
+            "resume_from",
+            model_config.get("resume_from", 0),
+        )
+        or 0
+    )
+
     # 允许通过 model_config 或 extra_args 覆盖 Bagel 推理相关超参
     bagel_keys = [
         "num_gpus",
@@ -376,10 +385,24 @@ def bagel_engine(
 
     # 数据并行：num_workers>1 时按 JSONL 分片，多进程并发推理
     num_workers = int(extra_args.get("num_workers", model_config.get("num_workers", 1)))
+
+    # 当前仅在单 worker 模式下支持基于 JSONL 行数的断点续跑。
+    # 若用户同时指定了 resume_from>0 且 num_workers>1，则回退到单 worker，
+    # 避免在分片模式下错误地在每个 shard 内重复跳过样本。
+    if resume_from > 0 and num_workers > 1:
+        print(
+            "[Bagel] 检测到 num_workers>1 且启用了断点续跑，"
+            "当前版本仅在单 worker 模式下支持 resume，"
+            "将自动回退到 num_workers=1。"
+        )
+        num_workers = 1
+
     if num_workers <= 1:
         # 单进程路径，直接调用
         # 默认在评测工具中关闭逐样本详细日志，可通过 verbose=True 打开
         kwargs.setdefault("verbose", False)
+        if resume_from > 0:
+            kwargs["resume_from"] = resume_from
         from infer import run_bagel_inference
 
         run_bagel_inference(**kwargs)
