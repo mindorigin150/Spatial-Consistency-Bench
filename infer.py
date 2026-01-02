@@ -522,6 +522,7 @@ def run_bagel_inference(
     cfg_renorm_type: str = "text_channel",
     benchmark: str | None = None,
     coord_format: str | None = None,
+    resume_from: int | None = None,
     verbose: bool = True,
 ) -> None:
     """供外部（如 engines.py）调用的 Bagel 批量推理入口。"""
@@ -547,6 +548,7 @@ def run_bagel_inference(
         cfg_renorm_type=cfg_renorm_type,
         benchmark=benchmark,
         coord_format=coord_format,
+        resume_from=resume_from,
         verbose=verbose,
         quiet=not verbose,
     )
@@ -638,7 +640,16 @@ def _run_bagel_with_args(args) -> None:
     with open(args.input_file, 'r', encoding='utf-8') as f:
         samples = [json.loads(line) for line in f]
 
-    print(f"Loaded {len(samples)} samples")
+    total_samples = len(samples)
+    resume_from = getattr(args, "resume_from", None) or 0
+    if resume_from < 0:
+        resume_from = 0
+    if resume_from > total_samples:
+        resume_from = total_samples
+
+    print(f"Loaded {total_samples} samples")
+    if resume_from > 0:
+        print(f"Resuming from sample index {resume_from} (already processed: {resume_from}/{total_samples})")
     print(f"CoT mode: {'Enabled' if args.enable_cot else 'Disabled'}")
 
     # Process samples
@@ -654,9 +665,12 @@ def _run_bagel_with_args(args) -> None:
     # 显式提示当前运行将写入的 JSONL 路径，便于在外部监控
     print(f"Writing incremental results to: {args.output_file}")
 
-    # Open output file for writing incrementally
-    with open(args.output_file, 'w', encoding='utf-8') as f_out:
+    # Open output file for writing incrementally（支持断点续写）
+    file_mode = 'a' if resume_from > 0 and os.path.exists(args.output_file) else 'w'
+    with open(args.output_file, file_mode, encoding='utf-8') as f_out:
         for i, sample in enumerate(tqdm(samples, desc="Processing samples")):
+            if i < resume_from:
+                continue
             if verbose:
                 print(f"\n{'='*80}")
                 print(f"Processing sample {i+1}/{len(samples)}: {sample.get('id', 'unknown')}")

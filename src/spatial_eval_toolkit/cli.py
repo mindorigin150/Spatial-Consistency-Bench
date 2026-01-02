@@ -131,6 +131,15 @@ def _build_model_config(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main() -> None:
+    def _count_lines(path: str) -> int:
+        if not os.path.exists(path):
+            return 0
+        count = 0
+        with open(path, "rb") as f:
+            for _ in f:
+                count += 1
+        return count
+
     ap = argparse.ArgumentParser(description="统一多 benchmark / 多引擎的评测入口脚本")
     # 模型与引擎
     ap.add_argument("--model", type=str, required=True, help="模型路径或标识")
@@ -245,8 +254,31 @@ def main() -> None:
             benchmark=benchmark,
             task_name=pred_task_name,
         )
-        if args.force or not os.path.exists(pred_jsonl):
-            print(f"[Run] {benchmark}/{task_name} -> {pred_jsonl}")
+
+        # 处理断点续跑 / 跳过逻辑
+        resume_from = 0
+        if not args.force and os.path.exists(pred_jsonl):
+            input_lines = _count_lines(input_jsonl)
+            output_lines = _count_lines(pred_jsonl)
+            if input_lines > 0 and output_lines >= input_lines:
+                print(
+                    f"[Skip] predictions already complete: "
+                    f"{pred_jsonl} ({output_lines}/{input_lines})"
+                )
+            else:
+                resume_from = max(0, min(output_lines, input_lines))
+                print(
+                    f"[Run] resume {benchmark}/{task_name} from "
+                    f"{resume_from}/{input_lines} -> {pred_jsonl}"
+                )
+        else:
+            if args.force and os.path.exists(pred_jsonl):
+                print(f"[Run] overwrite existing predictions (force): {pred_jsonl}")
+            else:
+                print(f"[Run] {benchmark}/{task_name} -> {pred_jsonl}")
+
+        need_run = args.force or not os.path.exists(pred_jsonl) or resume_from > 0
+        if need_run:
             extra: Dict[str, Any] = {
                 # 基本字段：问题所在的键
                 "question_field": task_cfg.get("question_field", "question"),
@@ -260,6 +292,9 @@ def main() -> None:
             )
             if coord_format:
                 extra["coord_format"] = coord_format
+            # 若存在部分已完成的预测，则在引擎中从指定行继续
+            if resume_from > 0:
+                extra["resume_from"] = resume_from
             if args.engine == "bagel":
                 # 将 Bagel 数据并行配置从 CLI 传入引擎
                 extra["num_workers"] = args.bagel_num_workers
@@ -280,8 +315,6 @@ def main() -> None:
                 mode=mode,
                 extra_args=extra,
             )
-        else:
-            print(f"[Skip] predictions exists: {pred_jsonl}")
 
         # 3) 评估并写入汇总结构
         summary = summaries.setdefault(
