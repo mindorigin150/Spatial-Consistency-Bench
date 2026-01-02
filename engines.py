@@ -110,6 +110,7 @@ def vllm_engine(
         extra_args = {}
 
     llm = model_config["llm"]
+    resume_from = int(extra_args.get("resume_from", 0) or 0)
     batch_size = int(model_config.get("batch_size", 64))
     temperature = float(model_config.get("temperature", 0.0))
     max_tokens = int(model_config.get("max_tokens", 2048))
@@ -120,13 +121,18 @@ def vllm_engine(
     tokenizer = llm.get_tokenizer()
 
     ensure_dir(os.path.dirname(output_jsonl))
-    writer = open(output_jsonl, "w", encoding="utf-8")
+    write_mode = "a" if resume_from > 0 and os.path.exists(output_jsonl) else "w"
+    writer = open(output_jsonl, write_mode, encoding="utf-8")
 
     def count_lines_fast(path: str) -> int:
         with open(path, "rb") as f:
             return sum(1 for _ in f)
 
-    total_samples = count_lines_fast(input_jsonl)
+    total_all = count_lines_fast(input_jsonl)
+    if resume_from > 0 and resume_from < total_all:
+        total_samples = total_all - resume_from
+    else:
+        total_samples = total_all
     total_batches = math.ceil(total_samples / batch_size) if batch_size > 0 else 1
 
     samples_bar = tqdm(
@@ -160,7 +166,12 @@ def vllm_engine(
         return outputs
 
     try:
+        idx = 0
         for item in load_jsonl(input_jsonl):
+            if idx < resume_from:
+                idx += 1
+                continue
+
             samples_bar.update(1)
 
             img_rel = collect_images_from_item(item)
@@ -254,8 +265,18 @@ def bagel_engine(
         elif key in extra_args:
             kwargs[key] = extra_args[key]
 
+    # 透传基准信息与断点续跑配置给 Bagel 推理入口
+    benchmark = extra_args.get("benchmark")
+    coord_format = extra_args.get("coord_format")
+    resume_from = extra_args.get("resume_from")
+    if benchmark is not None:
+        kwargs["benchmark"] = benchmark
+    if coord_format is not None:
+        kwargs["coord_format"] = coord_format
+    if resume_from is not None:
+        kwargs["resume_from"] = int(resume_from)
+
     run_bagel_inference(**kwargs)
 
 
 register_engine("bagel", bagel_engine)
-

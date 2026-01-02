@@ -667,10 +667,13 @@ def _run_bagel_with_args(args) -> None:
 
     # Open output file for writing incrementally（支持断点续写）
     file_mode = 'a' if resume_from > 0 and os.path.exists(args.output_file) else 'w'
+    remaining_samples = samples[resume_from:]
+    total_remaining = len(remaining_samples)
     with open(args.output_file, file_mode, encoding='utf-8') as f_out:
-        for i, sample in enumerate(tqdm(samples, desc="Processing samples")):
-            if i < resume_from:
-                continue
+        for local_idx, sample in enumerate(
+            tqdm(remaining_samples, desc="Processing samples", total=total_remaining)
+        ):
+            i = resume_from + local_idx
             if verbose:
                 print(f"\n{'='*80}")
                 print(f"Processing sample {i+1}/{len(samples)}: {sample.get('id', 'unknown')}")
