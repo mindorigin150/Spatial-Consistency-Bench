@@ -359,6 +359,7 @@ def bagel_engine(
         "cfg_renorm_type",
         "output_dir",
         "verbose",
+        "save_cot_artifacts",
     ]
 
     for key in bagel_keys:

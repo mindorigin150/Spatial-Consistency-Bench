@@ -202,6 +202,11 @@ def main() -> None:
         help="Bagel 数据并行 worker 数（默认为 1，表示不分片）",
     )
     ap.add_argument(
+        "--bagel-save-cot-artifacts",
+        action="store_true",
+        help="对于启用 CoT 的 Bagel 推理，是否保存中间推理图像和元数据（默认不保存）。",
+    )
+    ap.add_argument(
         "--force",
         action="store_true",
         help="若指定，则无视已有输出文件，强制重新推理",
@@ -306,6 +311,8 @@ def main() -> None:
                     benchmark,
                     f"{pred_task_name}_images",
                 )
+                if args.bagel_save_cot_artifacts:
+                    extra["save_cot_artifacts"] = True
             run_inference(
                 engine=args.engine,
                 model_config=model_config,
