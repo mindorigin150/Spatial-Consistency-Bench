@@ -777,8 +777,42 @@ def _run_bagel_with_args(args) -> None:
 
 
 def main():
+    """命令行入口。
+
+    为了与评测框架的调用方式保持一致，这里也统一走
+    ``run_bagel_inference`` 这一对外接口，而不是直接
+    调用内部的 ``_run_bagel_with_args``。这样：
+
+    - CLI 与评测工具使用同一套参数拼装与运行逻辑；
+    - Bagel 模型加载 / 推理细节与上层 eval 规范（JSONL
+      字段、benchmark 名称等）的边界更清晰。
+    """
     args = parse_args()
-    _run_bagel_with_args(args)
+    run_bagel_inference(
+        model_path=args.model_path,
+        num_gpus=args.num_gpus,
+        input_file=args.input_file,
+        image_base_dir=args.image_base_dir,
+        output_file=args.output_file,
+        output_dir=args.output_dir,
+        checkpoint_file=args.checkpoint_file,
+        max_mem_per_gpu=args.max_mem_per_gpu,
+        seed=args.seed,
+        enable_cot=args.enable_cot,
+        max_cot_iterations=args.max_cot_iterations,
+        do_sample=args.do_sample,
+        text_temperature=args.text_temperature,
+        cfg_text_scale=args.cfg_text_scale,
+        cfg_img_scale=args.cfg_img_scale,
+        num_timesteps=args.num_timesteps,
+        timestep_shift=args.timestep_shift,
+        cfg_renorm_min=args.cfg_renorm_min,
+        cfg_renorm_type=args.cfg_renorm_type,
+        benchmark=getattr(args, "benchmark", None),
+        coord_format=getattr(args, "coord_format", None),
+        resume_from=getattr(args, "resume_from", None),
+        verbose=not getattr(args, "quiet", False),
+    )
 
 
 if __name__ == "__main__":
