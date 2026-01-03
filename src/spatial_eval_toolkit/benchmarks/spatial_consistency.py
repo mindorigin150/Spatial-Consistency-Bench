@@ -8,7 +8,7 @@
 import os
 from typing import Any, Dict
 
-from evaluate import evaluate_choice_multi
+from ..evaluation import evaluate_choice_multi
 from ..utils import (
     collect_images_from_item,
     discover_input_files,

@@ -10,8 +10,8 @@
 
 from typing import Any, Dict
 
-from evaluate import evaluate_choice_multi
-from utils import extract_answer, load_jsonl
+from ..evaluation import evaluate_choice_multi
+from ..utils import extract_answer, load_jsonl
 
 
 def evaluate_simple_accuracy(task_cfg: Dict[str, Any], predictions_jsonl: str) -> Dict[str, Any]:

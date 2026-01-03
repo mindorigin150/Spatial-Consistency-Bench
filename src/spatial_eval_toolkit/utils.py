@@ -1,4 +1,5 @@
-# benchmark/utils.py
+"""通用工具函数（IO、答案解析、图片收集等）。"""
+
 import glob
 import json
 import os
@@ -9,7 +10,8 @@ from PIL import Image
 
 ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.IGNORECASE | re.DOTALL)
 FINAL_ANSWER_RE = re.compile(r"Final Answer:\s*(.*?)(?:\n|$)", re.IGNORECASE)
-OPT_LINE_RE = re.compile(r"^\s*([A-Z])\s*[\.\)]\s*(.+?)\s*$")
+# 选项行：支持 `A. foo` / `A) foo` / `A: foo` / `A：foo`
+OPT_LINE_RE = re.compile(r"^\s*([A-Z])\s*[\.\):：]\s*(.+?)\s*$")
 IMG_KEY_RE = re.compile(r"^image_(\d+)$")
 
 
@@ -33,17 +35,16 @@ def write_jsonl(path: str, records: Iterable[Dict]) -> None:
 
 
 def save_jsonl(path: str, records: Iterable[Dict]) -> None:
-    """
-    与 write_jsonl 等价的别名，便于在文档与代码中使用更直观的命名。
-    """
+    """与 write_jsonl 等价的别名，便于在文档与代码中使用更直观的命名。"""
     write_jsonl(path, records)
 
 
 def parse_answer(text: Optional[str]) -> str:
-    """
-    统一的答案解析逻辑：
-    1) 优先从 <answer>...</answer> 标签中抽取
-    2) 其次匹配 'Final Answer:' 形式
+    """统一的答案解析逻辑。
+
+    优先级：
+    1) <answer>...</answer> 标签
+    2) 'Final Answer: ...' 形式
     3) 否则返回最后一行非空文本
     """
     if not text:
@@ -65,23 +66,49 @@ def parse_answer(text: Optional[str]) -> str:
 
 
 def extract_answer(text: Optional[str]) -> str:
-    """
-    向后兼容的封装，供现有评估/推理代码使用。
-    """
+    """向后兼容的封装，供现有评估/推理代码使用。"""
     return parse_answer(text)
 
 
 def parse_options_from_question(question: Optional[str]) -> Dict[str, str]:
+    """从问题文本中解析多选题选项映射（A/B/C/D -> 文本）。"""
     opts: Dict[str, str] = {}
     if not question:
         return opts
-    for line in str(question).splitlines():
+    text = str(question)
+
+    # 逐行解析：典型格式如
+    # A. foo
+    # B) bar
+    # C: baz
+    for line in text.splitlines():
         m = OPT_LINE_RE.match(line)
         if m:
             key = m.group(1).upper()
             value = m.group(2).strip()
             if key and value:
                 opts[key] = value
+
+    # 若逐行未解析出选项，则兼容一行内写法：
+    # "... Options: A: foo, B: bar, C: baz, D: qux"
+    if not opts:
+        # 捕获从 "Options:" 之后到文本结束的部分
+        m = re.search(r"Options?:\s*(.*)", text, re.IGNORECASE | re.DOTALL)
+        if m:
+            tail = m.group(1).strip()
+            # 使用正则在整段文本中依次提取
+            # 形如 "A: ...", "B. ...", "C) ..." 的选项，
+            # 每个选项的内容一直延伸到下一个选项字母或文本结束。
+            pattern = re.compile(
+                r"([A-Za-z])\s*[\.\):：]\s*(.*?)(?=(?:[A-Za-z]\s*[\.\):：])|\Z)",
+                re.DOTALL,
+            )
+            for m_opt in pattern.finditer(tail):
+                key = m_opt.group(1).upper()
+                value = m_opt.group(2).strip(" \n\t.,;")
+                if key and value:
+                    opts[key] = value
+
     return opts
 
 
@@ -91,18 +118,25 @@ def norm_text(text: str) -> str:
     return text
 
 
-def guess_letter_from_pred(prediction: Optional[str], options_map: Optional[Dict[str, str]]) -> str:
+def guess_letter_from_pred(
+    prediction: Optional[str],
+    options_map: Optional[Dict[str, str]],
+) -> str:
+    """从模型输出文本中尽量猜测出选项字母（A/B/C/D）。"""
     if not prediction:
         return ""
     prediction = prediction.strip()
     if len(prediction) == 1 and prediction.isalpha():
         return prediction.upper()
-    m = re.match(r"^\s*([A-Za-z])\s*[\.\)]", prediction)
+    # 开头为 `A.` / `A)` / `A:` / `A：` 等
+    m = re.match(r"^\s*([A-Za-z])\s*[\.\):：]", prediction)
     if m:
         return m.group(1).upper()
     prediction_norm = norm_text(prediction)
     if options_map:
-        normalized_options = {key: norm_text(value) for key, value in options_map.items()}
+        normalized_options = {
+            key: norm_text(value) for key, value in options_map.items()
+        }
         for key, value in normalized_options.items():
             if prediction_norm == value:
                 return key
@@ -113,12 +147,7 @@ def guess_letter_from_pred(prediction: Optional[str], options_map: Optional[Dict
 
 
 def discover_input_files(task_cfg: Dict) -> List[str]:
-    """
-    返回该 task 的输入文件列表（按优先级）：
-    1) test_files: 显式列表
-    2) file_root + pattern: 在 root 下按通配符搜集
-    3) test_file: 单文件
-    """
+    """返回该 task 的输入文件列表（按优先级）。"""
     if "test_files" in task_cfg:
         files = list(task_cfg["test_files"])
         return sorted(files)
@@ -135,6 +164,7 @@ def discover_input_files(task_cfg: Dict) -> List[str]:
 
 
 def resolve_paths(paths: List[str], image_root: Optional[str] = None) -> List[str]:
+    """将相对路径列表解析为绝对路径（结合 image_root）。"""
     resolved: List[str] = []
     for path in paths:
         if os.path.isabs(path):
@@ -145,6 +175,7 @@ def resolve_paths(paths: List[str], image_root: Optional[str] = None) -> List[st
 
 
 def collect_images_from_item(item: Dict) -> List[str]:
+    """从记录中提取图片路径列表。"""
     if "images" in item and isinstance(item["images"], list):
         return list(item["images"])
     pairs = []
@@ -158,6 +189,7 @@ def collect_images_from_item(item: Dict) -> List[str]:
 
 
 def load_image_safe(path: str) -> Optional[Image.Image]:
+    """安全地加载图片，失败时返回 None 并打印错误。"""
     try:
         return Image.open(path).convert("RGB")
     except Exception as exc:  # noqa: BLE001
@@ -171,10 +203,7 @@ def build_task_output_path(
     benchmark: str,
     task_name: str,
 ) -> str:
-    """
-    构造未来统一的数据目录中，单个 task 的预测输出路径。
-    Phase 1 中仅提供工具函数，尚未在主流程中启用。
-    """
+    """构造统一数据目录中，单个 task 的预测输出路径。"""
     return os.path.join(outputs_root, model_name, benchmark, f"{task_name}.jsonl")
 
 
@@ -183,8 +212,5 @@ def build_benchmark_results_path(
     model_name: str,
     benchmark: str,
 ) -> str:
-    """
-    构造未来统一的数据目录中，单个 benchmark 的汇总结果路径。
-    Phase 1 中仅提供工具函数，尚未在主流程中启用。
-    """
+    """构造统一数据目录中，单个 benchmark 的汇总结果路径。"""
     return os.path.join(results_root, model_name, f"{benchmark}.json")
