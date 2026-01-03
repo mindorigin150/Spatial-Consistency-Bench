@@ -679,6 +679,16 @@ def _run_bagel_with_args(args) -> None:
                 print(f"Processing sample {i+1}/{len(samples)}: {sample.get('id', 'unknown')}")
                 print(f"Question: {sample.get('question', '')[:100]}...")
 
+            # 为 CrossPoint 等任务在 question 上追加坐标输出说明（CoT 和非 CoT 都生效）
+            benchmark = getattr(args, "benchmark", None)
+            coord_format = getattr(args, "coord_format", None)
+            if benchmark == "crosspoint":
+                orig_q = sample.get("question", sample.get("input_prompt", ""))
+                sample = dict(sample)
+                sample["question"] = _augment_crosspoint_question(
+                    orig_q, sample, benchmark, coord_format
+                )
+
             # Choose processing function based on CoT mode
             if args.enable_cot:
                 result = process_sample_cot(
@@ -691,16 +701,6 @@ def _run_bagel_with_args(args) -> None:
                     max_iterations=args.max_cot_iterations,
                 )
             else:
-                # 为 CrossPoint 等任务在 question 上追加坐标输出说明
-                benchmark = getattr(args, "benchmark", None)
-                coord_format = getattr(args, "coord_format", None)
-                if benchmark == "crosspoint":
-                    orig_q = sample.get("question", sample.get("input_prompt", ""))
-                    sample = dict(sample)
-                    sample["question"] = _augment_crosspoint_question(
-                        orig_q, sample, benchmark, coord_format
-                    )
-
                 result = process_sample_simple(
                     sample=sample,
                     inferencer=inferencer,
