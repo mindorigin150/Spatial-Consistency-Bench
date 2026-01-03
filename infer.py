@@ -235,6 +235,36 @@ def load_images(image_paths: List[str], image_base_dir: str) -> List[Image.Image
     return images
 
 
+def get_sample_image_paths(sample: Dict[str, Any]) -> List[str]:
+    """Resolve image paths for a sample.
+
+    Preference order:
+    1) Explicit `images` list field (backwards compatible with existing data).
+    2) Interleaved-style references in `question` / `input_prompt`, e.g.
+       `... <image_start>[problem_image_1]<image_end> ...`, where the key
+       `problem_image_1` maps to a relative image path in the same sample.
+    """
+    # 1) Standard list field used by current benchmarks
+    explicit_images = sample.get("images")
+    if explicit_images:
+        return list(explicit_images)
+
+    # 2) Interleaved image references inside the question text
+    question = sample.get("question", sample.get("input_prompt", "")) or ""
+    pattern = r'<image_start>\[([^\]]+)\]<image_end>'
+    image_keys = re.findall(pattern, question)
+
+    image_paths: List[str] = []
+    for key in image_keys:
+        if key in sample and sample[key]:
+            image_paths.append(sample[key])
+        else:
+            # Keep behavior soft-fail: just warn and continue with remaining images
+            print(f"Warning: interleaved image key '{key}' not found or empty in sample {sample.get('id', 'unknown')}")
+
+    return image_paths
+
+
 def extract_answer(text: str) -> str:
     """Extract answer from model output"""
     # Try to extract from <answer> tags first
@@ -266,7 +296,7 @@ def process_sample_simple(
 
     sample_id = sample.get('id', 'unknown')
     question = sample.get('question', sample.get('input_prompt', ''))
-    image_paths = sample.get('images', [])
+    image_paths = get_sample_image_paths(sample)
     gt_answer = sample.get('gt_answer', '')
 
     result = {
@@ -343,7 +373,7 @@ def process_sample_cot(
 
     sample_id = sample.get('id', 'unknown')
     question = sample.get('question', sample.get('input_prompt', ''))
-    image_paths = sample.get('images', [])
+    image_paths = get_sample_image_paths(sample)
     gt_answer = sample.get('gt_answer', '')
 
     result = {
