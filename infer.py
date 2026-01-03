@@ -104,6 +104,13 @@ def parse_args():
     parser.add_argument('--coord_format', type=str, default=None,
                         help='Coordinate format for model outputs (absolute, relative_1000, relative_1)')
 
+    # CoT artifact saving control
+    parser.add_argument(
+        '--save_cot_artifacts',
+        action='store_true',
+        help='Save CoT intermediate images and metadata (only effective when --enable_cot is set).',
+    )
+
     return parser.parse_args()
 
 
@@ -367,7 +374,8 @@ def process_sample_cot(
     output_dir: str,
     inference_hyper: Dict[str, Any],
     system_prompt: str,
-    max_iterations: int = 10
+    max_iterations: int = 10,
+    save_artifacts: bool = False,
 ) -> Dict[str, Any]:
     """Process a single sample with full CoT reasoning and image generation"""
 
@@ -393,10 +401,13 @@ def process_sample_cot(
         'input_images': []
     }
 
-    # Create sample-specific output folder
-    sample_output_dir = os.path.join(output_dir, f"sample_{sample_id}")
-    images_folder = os.path.join(sample_output_dir, "images")
-    os.makedirs(images_folder, exist_ok=True)
+    # Create sample-specific output folder only when saving artifacts
+    sample_output_dir = None
+    images_folder = None
+    if save_artifacts:
+        sample_output_dir = os.path.join(output_dir, f"sample_{sample_id}")
+        images_folder = os.path.join(sample_output_dir, "images")
+        os.makedirs(images_folder, exist_ok=True)
 
     try:
         # Load and save input images
@@ -407,11 +418,12 @@ def process_sample_cot(
                 result['error'] = 'Failed to load one or more images'
                 return result
 
-            # Save input images
-            for i, img in enumerate(images):
-                input_img_path = os.path.join(images_folder, f"input_image_{i+1}.png")
-                img.save(input_img_path)
-                result['input_images'].append(f"images/input_image_{i+1}.png")
+            # Save input images if requested
+            if save_artifacts and images_folder is not None:
+                for i, img in enumerate(images):
+                    input_img_path = os.path.join(images_folder, f"input_image_{i+1}.png")
+                    img.save(input_img_path)
+                    result['input_images'].append(f"images/input_image_{i+1}.png")
 
         # Prepare initial input
         if images:
@@ -473,16 +485,17 @@ def process_sample_cot(
 
                 image_output = output[0]
 
-                # Save generated image
-                image_filename = f'reasoning_image_{iteration + 1}.png'
-                image_path = os.path.join(images_folder, image_filename)
-                image_output.save(image_path)
+                # Save generated image only when requested
+                if save_artifacts and images_folder is not None:
+                    image_filename = f'reasoning_image_{iteration + 1}.png'
+                    image_path = os.path.join(images_folder, image_filename)
+                    image_output.save(image_path)
 
-                relative_image_path = f"images/{image_filename}"
-                reasoning_images.append(image_output)
-                result['generated_images'].append(relative_image_path)
+                    relative_image_path = f"images/{image_filename}"
+                    reasoning_images.append(image_output)
+                    result['generated_images'].append(relative_image_path)
 
-                step_data['image'] = relative_image_path
+                    step_data['image'] = relative_image_path
 
                 # Update input for next iteration
                 current_input = current_input_with_reasoning + [image_output]
@@ -501,25 +514,27 @@ def process_sample_cot(
             predicted_answer = extract_answer(final_text)
             result['answer'] = predicted_answer
             result['full_output'] = '\n\n'.join(reasoning_text)
+        metadata_path = None
+        if save_artifacts and sample_output_dir is not None:
+            # Save metadata JSON alongside images
+            metadata = {
+                'id': sample_id,
+                'question': question,
+                'gt_answer': gt_answer,
+                'answer': result['answer'],
+                'input_images': result['input_images'],
+                'reasoning_steps': result['reasoning_steps'],
+                'total_steps': len(result['reasoning_steps']),
+                'total_generated_images': len(result['generated_images'])
+            }
 
-        # Save metadata JSON
-        metadata = {
-            'id': sample_id,
-            'question': question,
-            'gt_answer': gt_answer,
-            'answer': result['answer'],
-            'input_images': result['input_images'],
-            'reasoning_steps': result['reasoning_steps'],
-            'total_steps': len(result['reasoning_steps']),
-            'total_generated_images': len(result['generated_images'])
-        }
-
-        metadata_path = os.path.join(sample_output_dir, "metadata.json")
-        with open(metadata_path, 'w', encoding='utf-8') as f:
-            json.dump(metadata, f, indent=2, ensure_ascii=False)
+            metadata_path = os.path.join(sample_output_dir, "metadata.json")
+            with open(metadata_path, 'w', encoding='utf-8') as f:
+                json.dump(metadata, f, indent=2, ensure_ascii=False)
 
         result['success'] = True
-        result['metadata_path'] = metadata_path
+        if metadata_path is not None:
+            result['metadata_path'] = metadata_path
 
     except Exception as e:
         result['error'] = str(e)
@@ -542,6 +557,7 @@ def run_bagel_inference(
     seed: int = 42,
     enable_cot: bool = False,
     max_cot_iterations: int = 10,
+    save_cot_artifacts: bool = False,
     do_sample: bool = True,
     text_temperature: float = 0.3,
     cfg_text_scale: float = 4.0,
@@ -568,6 +584,7 @@ def run_bagel_inference(
         seed=seed,
         enable_cot=enable_cot,
         max_cot_iterations=max_cot_iterations,
+        save_cot_artifacts=save_cot_artifacts,
         do_sample=do_sample,
         text_temperature=text_temperature,
         cfg_text_scale=cfg_text_scale,
@@ -630,8 +647,9 @@ def _run_bagel_with_args(args) -> None:
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    # Create output directory
-    os.makedirs(args.output_dir, exist_ok=True)
+    # Create output directory only when CoT artifacts are requested
+    if getattr(args, "enable_cot", False) and getattr(args, "save_cot_artifacts", False):
+        os.makedirs(args.output_dir, exist_ok=True)
 
     # Setup model
     model, vae_model, tokenizer, vae_transform, vit_transform, new_token_ids = setup_model(args)
@@ -729,6 +747,7 @@ def _run_bagel_with_args(args) -> None:
                     inference_hyper=inference_hyper,
                     system_prompt=system_prompt,
                     max_iterations=args.max_cot_iterations,
+                    save_artifacts=getattr(args, "save_cot_artifacts", False),
                 )
             else:
                 result = process_sample_simple(
@@ -802,7 +821,7 @@ def _run_bagel_with_args(args) -> None:
         print(f"Correct answers: {correct_count}")
         print(f"Accuracy: {accuracy:.2f}%")
     print(f"Results saved to: {args.output_file}")
-    if args.enable_cot:
+    if args.enable_cot and getattr(args, "save_cot_artifacts", False):
         print(f"Generated images and metadata saved to: {args.output_dir}")
 
 
@@ -842,6 +861,7 @@ def main():
         coord_format=getattr(args, "coord_format", None),
         resume_from=getattr(args, "resume_from", None),
         verbose=not getattr(args, "quiet", False),
+        save_cot_artifacts=getattr(args, "save_cot_artifacts", False),
     )
 
 
