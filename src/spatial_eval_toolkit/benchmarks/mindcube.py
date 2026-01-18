@@ -16,7 +16,6 @@ from ..utils import (
 )
 
 from . import BenchmarkAdapter, register_adapter
-from .spatial_consistency import evaluate_outputs as _generic_eval  # 复用结构约定
 
 
 def _iter_input_paths(task_cfg: Dict[str, Any]) -> List[str]:
@@ -78,22 +77,70 @@ def evaluate_outputs(
     predictions_jsonl: str,
     summary_dict: Dict[str, Any],
 ) -> None:
-    """对 MindCube 预测结果做简化版评估。
+    """对 MindCube 预测结果进行评估，对接原仓库的官方 metric。
 
-    - 优先使用 predictions_jsonl 中的 `predicted_answer` 字段；
-    - 若不存在，则回退到 `answer` 字段并通过 extract_answer 解析；
-    - 与 task_cfg 指定的 gt_field 进行字符串相等比较，计算 accuracy。
+    流程与 MindCube 提供的评估系统保持一致：
+    1) 使用 MindCube/src/evaluation 中的 auto_evaluate 自动检测评估模式
+    2) 支持两种评估模式：
+       - basic: 仅计算答案准确率
+       - cogmap: 完整的认知地图评估（包括空间关系相似度）
+    3) 返回详细的分层统计数据，包括按 setting 分类的准确率
     """
-    from .utils_simple_accuracy import evaluate_simple_accuracy
+    import sys
+    import os
 
-    metrics = evaluate_simple_accuracy(task_cfg, predictions_jsonl)
+    # 延迟导入，避免在未使用 MindCube 时强依赖其环境
+    mindcube_root = os.path.join(os.path.dirname(__file__), "../../../MindCube")
+    if not os.path.exists(mindcube_root):
+        raise ValueError(
+            f"MindCube 源码目录不存在: {mindcube_root}\n"
+            "请确保 MindCube 仓库位于项目根目录下"
+        )
+
+    # 将 MindCube/src 添加到 Python 路径
+    mindcube_src = os.path.join(mindcube_root, "src")
+    if mindcube_src not in sys.path:
+        sys.path.insert(0, mindcube_src)
+
+    try:
+        from evaluation import auto_evaluate
+    except ImportError as e:
+        raise ImportError(
+            f"无法导入 MindCube 评估模块: {e}\n"
+            f"请确保 MindCube 源码完整且依赖已安装"
+        )
+
+    # 调用 MindCube 官方评估
+    eval_results = auto_evaluate(predictions_jsonl)
+
+    # 提取评估结果
+    results = eval_results.get("results", {})
+    error_cases = eval_results.get("error_cases", {})
+
+    # 构造统一的 metrics 格式
+    total = results.get("total", 0)
+    correct = results.get("gen_cogmap_correct", 0)
+    accuracy = results.get("gen_cogmap_accuracy", 0.0)
+
+    metrics: Dict[str, Any] = {
+        "overall_accuracy": accuracy,
+        "total": total,
+        "correct": correct,
+        "unfiltered_total": results.get("unfiltered_total", total),
+        "settings": results.get("settings", {}),
+        "error_cases_count": sum(len(v) for v in error_cases.values()),
+    }
+
+    # 如果有认知地图相似度指标，也包含进来
+    if "cogmap_similarity" in results:
+        metrics["cogmap_similarity"] = results["cogmap_similarity"]
+
     task_name = task_cfg.get("name", "mindcube_task")
-
     tasks = summary_dict.setdefault("tasks", {})
     tasks[task_name] = {
         "metrics": metrics,
-        "primary_metric": "accuracy",
-        "score": float(metrics.get("accuracy", 0.0)),
+        "primary_metric": "overall_accuracy",
+        "score": float(accuracy),
     }
 
 
