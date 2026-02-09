@@ -88,6 +88,12 @@ python run_benchmark.py \
   --engine bagel \
   --tasks tasks.yaml \
   --benchmark-filter spatial_consistency
+
+python run_benchmark.py \
+  --model /scratch/by2593/Bagel-Zebra-CoT-SpaConp/results/checkpoints_co3d_v3/0002400 \
+  --engine bagel \
+  --tasks /scratch/by2593/Spatial-Consistency-Bench/config/mindcube/co3d_v3_mindcube_rawqa.yaml \
+  --benchmark-filter spatial_consistency
 ```
 
 此时：

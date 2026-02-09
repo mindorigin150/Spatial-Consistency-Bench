@@ -97,3 +97,32 @@ python run_benchmark.py --model <MODEL_PATH> --tasks tasks.yaml --engine vllm
 - 在对应环境中安装该后端的官方 requirements，再以 `pip install -e .` 安装本工具集；
 - 通过 `--engine` 参数切换不同环境下的使用方式。
 
+
+
+
+# 不同数据集格式
+- question: 问题
+- gt_answer: 标准答案
+- images: 图片
+
+
+- MMSI-Bench:
+  - question: question
+  - gt_answer: gt_answer
+  - images: images
+- MindCube:
+  - question: question
+  - gt_answer: gt_answer
+  - images: images
+- CrossPoint:
+  - question: question
+  - gt_answer: gt_answer
+  - images: images
+- Spatial-Consistency-Bench
+  - question: question
+  - gt_answer: gt_answer
+  - images: images
+- zebra-cot:
+  - question: Question
+  - gt_answer: Final Answer
+  - images: problem_image_x (不是列表！而是分散在顶层的键)

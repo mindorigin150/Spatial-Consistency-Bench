@@ -53,6 +53,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description='Batch inference for Bagel-Zebra-CoT')
     parser.add_argument('--model_path', type=str, required=True,
                         help='Path to the model checkpoint directory')
+    parser.add_argument('--base_model_path', type=str, default=None,
+                        help='Path to base model for loading config files (llm_config.json, vit_config.json, ae.safetensors). '
+                             'If not specified, will try to load from model_path. '
+                             'Use this when model_path only contains checkpoint weights (model.safetensors) without config files.')
     parser.add_argument('--num_gpus', type=int, default=None,
                         help='Number of GPUs to use (default: use all available)')
     parser.add_argument('--input_file', type=str, required=True,
@@ -117,10 +121,26 @@ def parse_args():
 def setup_model(args):
     """Initialize and load the model"""
     checkpoint_dir = args.model_path
-    checkpoint_path = os.path.join(checkpoint_dir, args.checkpoint_file)
+    
+    # Determine where to load configs from
+    # If base_model_path is specified, use it for configs; otherwise use model_path
+    if args.base_model_path is not None:
+        config_dir = args.base_model_path
+        print(f"Loading configs from: {config_dir}")
+    else:
+        config_dir = checkpoint_dir
+    
+    # Determine checkpoint file path
+    # Try model.safetensors first (training checkpoint), then fall back to specified checkpoint_file
+    if os.path.exists(os.path.join(checkpoint_dir, "model.safetensors")):
+        checkpoint_file = "model.safetensors"
+    else:
+        checkpoint_file = args.checkpoint_file
+    
+    checkpoint_path = os.path.join(checkpoint_dir, checkpoint_file)
 
-    print(f"Loading model from: {checkpoint_dir}")
-    print(f"Checkpoint file: {args.checkpoint_file}")
+    print(f"Loading model checkpoint from: {checkpoint_dir}")
+    print(f"Checkpoint file: {checkpoint_file}")
 
     # Show GPU info
     num_gpus = args.num_gpus if args.num_gpus is not None else torch.cuda.device_count()
@@ -130,17 +150,17 @@ def setup_model(args):
         props = torch.cuda.get_device_properties(i)
         print(f"  GPU {i}: {props.name}, {props.total_memory / 1e9:.1f} GB")
 
-    # Load configs
-    llm_config = Qwen2Config.from_json_file(os.path.join(checkpoint_dir, "llm_config.json"))
+    # Load configs from config_dir
+    llm_config = Qwen2Config.from_json_file(os.path.join(config_dir, "llm_config.json"))
     llm_config.qk_norm = True
     llm_config.tie_word_embeddings = False
     llm_config.layer_module = "Qwen2MoTDecoderLayer"
 
-    vit_config = SiglipVisionConfig.from_json_file(os.path.join(checkpoint_dir, "vit_config.json"))
+    vit_config = SiglipVisionConfig.from_json_file(os.path.join(config_dir, "vit_config.json"))
     vit_config.rope = False
     vit_config.num_hidden_layers = vit_config.num_hidden_layers - 1
 
-    vae_model, vae_config = load_ae(local_path=os.path.join(checkpoint_dir, "ae.safetensors"))
+    vae_model, vae_config = load_ae(local_path=os.path.join(config_dir, "ae.safetensors"))
 
     config = BagelConfig(
         visual_gen=True,
@@ -162,8 +182,8 @@ def setup_model(args):
         model = Bagel(language_model, vit_model, config)
         model.vit_model.vision_model.embeddings.convert_conv2d_to_linear(vit_config, meta=True)
 
-    # Load tokenizer
-    tokenizer = Qwen2Tokenizer.from_pretrained(checkpoint_dir)
+    # Load tokenizer from config_dir
+    tokenizer = Qwen2Tokenizer.from_pretrained(config_dir)
     tokenizer, new_token_ids, _ = add_special_tokens(tokenizer)
 
     # Image transforms
@@ -241,35 +261,97 @@ def load_images(image_paths: List[str], image_base_dir: str) -> List[Image.Image
             return None
     return images
 
+def load_question(sample: Dict[str, Any]) -> str:
+    """
+    Extract quesitons from sample
+    Supporting formats:
+    
+    1. Question
+    2. question
+    3. input_prompt
+    """
+    questions_to_get = ['question', 'Question', 'input_prompt']
+    question = ''
+    for key in questions_to_get:
+        if key in sample:
+            question = sample[key]
+            break
+    if question == None:
+        print(f"[WARNING] Fail to load questions!")
+
+    return question
+
+def load_gt_answer(sample: Dict[str, Any]) -> str:
+    """
+    Extract ground truth answer from sample
+    Supporting formats:
+    
+    1. gt_answer
+    2. Final Answer
+    """
+    gt_answer_to_get = ['gt_answer', 'Final Answer']
+    gt_answer = ''
+    for key in gt_answer_to_get:
+        if key in sample:
+            gt_answer = sample[key]
+            break
+    if gt_answer == None:
+        print(f"[WARNING] Fail to load ground truth answer!")
+    return gt_answer
+
 
 def get_sample_image_paths(sample: Dict[str, Any]) -> List[str]:
     """Resolve image paths for a sample.
-
-    Preference order:
-    1) Explicit `images` list field (backwards compatible with existing data).
-    2) Interleaved-style references in `question` / `input_prompt`, e.g.
-       `... <image_start>[problem_image_1]<image_end> ...`, where the key
-       `problem_image_1` maps to a relative image path in the same sample.
+    
+    Fixed Logic:
+    1) Parse `question` to find specific image keys (e.g., [image_A]). 
+       This ensures we ONLY load images that are part of the prompt, 
+       excluding 'reasoning_image' which are for training only.
+    2) If no keys found in text, fallback to `images` field (legacy support),
+       but explicitly filter out 'reasoning' keys.
     """
-    # 1) Standard list field used by current benchmarks
+    
+    # 获取问题文本
+    # 假设 load_question 是你自定义的函数，如果没有，使用 sample.get("question", ...)
+    # question = load_question(sample) 
+    question = sample.get("question", sample.get("input_prompt", "")) or ""
+    # --- 策略 1: 基于文本解析 (Inference 时的正确做法) ---
+    # 提取 <image_start>[key]<image_end> 中的 key
+    pattern = r'<image_start>\[([^\]]+)\]<image_end>'
+    image_keys_in_text = re.findall(pattern, question)
+    # 如果在文本中找到了引用，就只加载这些引用的图片
+    if image_keys_in_text:
+        image_paths: List[str] = []
+        
+        # 图片路径可能直接在 sample 根目录，也可能在 sample['images'] 字典里
+        images_source = sample.get("images", sample)
+        
+        for key in image_keys_in_text:
+            # 尝试从 images 字典中获取
+            if isinstance(images_source, dict) and key in images_source:
+                image_paths.append(images_source[key])
+            # 尝试从 sample 根目录获取 (兼容某些扁平结构)
+            elif key in sample:
+                image_paths.append(sample[key])
+            else:
+                print(f"Warning: Image key '{key}' found in question text but missing in data dictionary for id: {sample.get('id')}")
+        
+        return image_paths
+    # --- 策略 2: 兜底策略 (Fallback) ---
+    # 如果文本里没有标签 (可能是旧数据)，则加载 images 字段
     explicit_images = sample.get("images")
     if explicit_images:
-        return list(explicit_images)
-
-    # 2) Interleaved image references inside the question text
-    question = sample.get("question", sample.get("input_prompt", "")) or ""
-    pattern = r'<image_start>\[([^\]]+)\]<image_end>'
-    image_keys = re.findall(pattern, question)
-
-    image_paths: List[str] = []
-    for key in image_keys:
-        if key in sample and sample[key]:
-            image_paths.append(sample[key])
+        if isinstance(explicit_images, dict):
+            # Dict format: {"image_1": "path...", "reasoning_image": "path..."}
+            # 关键修复：在这里过滤掉 key 中包含 "reasoning" 的图片
+            return [
+                path for key, path in explicit_images.items() 
+                if "reasoning" not in key
+            ]
         else:
-            # Keep behavior soft-fail: just warn and continue with remaining images
-            print(f"Warning: interleaved image key '{key}' not found or empty in sample {sample.get('id', 'unknown')}")
-
-    return image_paths
+            # List format: ["path1", "path2"] - 列表形式无法通过 key 过滤，只能全部返回
+            return list(explicit_images)
+    return []
 
 
 def extract_answer(text: str) -> str:
@@ -301,10 +383,13 @@ def process_sample_simple(
 ) -> Dict[str, Any]:
     """Process a single sample without CoT (understanding only)"""
 
-    sample_id = sample.get('id', 'unknown')
-    question = sample.get('question', sample.get('input_prompt', ''))
+    sample_id = sample.get('id', sample.get('idx', 'unknown'))
+    # question = sample.get('question', sample.get('input_prompt', ''))
+    question = load_question(sample)
+
     image_paths = get_sample_image_paths(sample)
-    gt_answer = sample.get('gt_answer', '')
+    # gt_answer = sample.get('gt_answer', '')
+    gt_answer = load_gt_answer(sample)
 
     result = {
         'id': sample_id,
@@ -379,10 +464,13 @@ def process_sample_cot(
 ) -> Dict[str, Any]:
     """Process a single sample with full CoT reasoning and image generation"""
 
-    sample_id = sample.get('id', 'unknown')
-    question = sample.get('question', sample.get('input_prompt', ''))
+    sample_id = sample.get('id', sample.get('idx', 'unknown'))
+    # question = sample.get('question', sample.get('input_prompt', ''))
+    question = load_question(sample)
+    
     image_paths = get_sample_image_paths(sample)
-    gt_answer = sample.get('gt_answer', '')
+    # gt_answer = sample.get('gt_answer', '')
+    gt_answer = load_gt_answer(sample)
 
     result = {
         'id': sample_id,
@@ -570,10 +658,12 @@ def run_bagel_inference(
     coord_format: str | None = None,
     resume_from: int | None = None,
     verbose: bool = True,
+    base_model_path: str | None = None,
 ) -> None:
     """供外部（如 engines.py）调用的 Bagel 批量推理入口。"""
     args = argparse.Namespace(
         model_path=model_path,
+        base_model_path=base_model_path,
         num_gpus=num_gpus,
         input_file=input_file,
         image_base_dir=image_base_dir,
@@ -839,6 +929,7 @@ def main():
     args = parse_args()
     run_bagel_inference(
         model_path=args.model_path,
+        base_model_path=getattr(args, "base_model_path", None),
         num_gpus=args.num_gpus,
         input_file=args.input_file,
         image_base_dir=args.image_base_dir,
