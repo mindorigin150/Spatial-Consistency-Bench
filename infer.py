@@ -769,9 +769,16 @@ def _run_bagel_with_args(args) -> None:
 
     # System prompts
     if args.enable_cot:
-        system_prompt = '''You are an AI reasoning assistant capable of step-by-step interleaved text and visual chain of thought. Think step by step and generate visual aids to enhance your problem-solving. You should first think about the reasoning and planning process in the mind before generating visual aids. Wrap your text reasoning with <think></think> tokens, and wrap your final conclusion with <answer></answer> tokens. Provide your final conclusion clearly in the format of '<answer>Final Answer: <answer here></answer>'.'''
+        system_prompt = (
+            "You are an AI reasoning assistant capable of step-by-step interleaved text and visual chain of thought. "
+            "Wrap your reasoning with <think></think> tokens. "
+            "Provide your final answer in the foramt '<answer>Final Answer: <answer here></answer>'."
+        )
     else:
-        system_prompt = '''You are an AI reasoning assistant capable of analyzing spatial arrangements and visual content. Analyze the provided images and question carefully, then provide your answer clearly in the format of '<answer>Your Answer</answer>'.'''
+        system_prompt = (
+            "You are a visual question answering assistant. "
+            "Answer the question directly in the format '<answer>Final Answer: <answer here></answer>'."
+        )
 
     # Load input data
     print(f"Loading input data from: {args.input_file}")
