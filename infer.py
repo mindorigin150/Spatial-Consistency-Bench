@@ -659,6 +659,7 @@ def run_bagel_inference(
     resume_from: int | None = None,
     verbose: bool = True,
     base_model_path: str | None = None,
+    max_think_token_n: int = 1000,
 ) -> None:
     """供外部（如 engines.py）调用的 Bagel 批量推理入口。"""
     args = argparse.Namespace(
@@ -688,6 +689,7 @@ def run_bagel_inference(
         resume_from=resume_from,
         verbose=verbose,
         quiet=not verbose,
+        max_think_token_n=max_think_token_n,
     )
     _run_bagel_with_args(args)
 
@@ -765,6 +767,7 @@ def _run_bagel_with_args(args) -> None:
         num_timesteps=args.num_timesteps,
         cfg_renorm_min=args.cfg_renorm_min,
         cfg_renorm_type=args.cfg_renorm_type,
+        max_think_token_n=args.max_think_token_n,
     )
 
     # System prompts
