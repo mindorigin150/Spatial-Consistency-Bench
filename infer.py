@@ -359,7 +359,12 @@ def extract_answer(text: str) -> str:
     # Try to extract from <answer> tags first
     answer_match = re.search(r'<answer>(.*?)</answer>', text, re.DOTALL | re.IGNORECASE)
     if answer_match:
-        return answer_match.group(1).strip()
+        extracted = answer_match.group(1).strip()
+        # Remove "Final Answer:" prefix if present
+        final_answer_match = re.search(r'Final Answer:\s*(.*)', extracted, re.IGNORECASE | re.DOTALL)
+        if final_answer_match:
+            return final_answer_match.group(1).strip()
+        return extracted
 
     # Try to extract from "Final Answer:" pattern
     final_answer_match = re.search(r'Final Answer:\s*(.*?)(?:\n|$)', text, re.IGNORECASE)
@@ -369,7 +374,12 @@ def extract_answer(text: str) -> str:
     # If no pattern found, return the last non-empty line
     lines = [line.strip() for line in text.split('\n') if line.strip()]
     if lines:
-        return lines[-1]
+        last_line = lines[-1]
+        # Try to remove "Final Answer:" from last line as well
+        final_answer_match = re.search(r'Final Answer:\s*(.*)', last_line, re.IGNORECASE)
+        if final_answer_match:
+            return final_answer_match.group(1).strip()
+        return last_line
 
     return text.strip()
 
