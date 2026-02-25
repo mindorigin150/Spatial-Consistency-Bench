@@ -347,7 +347,7 @@ def bagel_engine(
         "checkpoint_file",
         "max_mem_per_gpu",
         "seed",
-        "enable_cot",
+        "mode",
         "max_cot_iterations",
         "do_sample",
         "text_temperature",
@@ -378,9 +378,11 @@ def bagel_engine(
         kwargs["coord_format"] = coord_format
             
     if mode == "raw_qa":
-        kwargs["enable_cot"] = False
+        kwargs["mode"] = "qa"
     elif mode == "ffr":
-        kwargs["enable_cot"] = True
+        kwargs["mode"] = "interleaved_cot"
+    elif mode in ("qa", "interleaved_cot", "text_cot"):
+        kwargs["mode"] = mode
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 
@@ -440,7 +442,7 @@ def bagel_engine(
         worker_args["output_file"] = shard_out
 
         # 如果启用了 CoT 推理，为每个 worker 使用独立的 output_dir，防止文件夹命名冲突
-        if worker_args.get("enable_cot", False):
+        if worker_args.get("mode", "qa") == "interleaved_cot":
             base_output_dir = worker_args.get("output_dir", "inference_outputs")
             worker_args["output_dir"] = os.path.join(base_output_dir, f"shard_{idx:02d}")
 

@@ -892,7 +892,9 @@ def _run_bagel_with_args(args) -> None:
 
                 if has_gt and pred not in (None, ""):
                     evaluated_count += 1
-                    if str(pred).strip() == str(gt).strip():
+                    # Normalize gt: strip <answer>...</answer> tags if present
+                    gt_normalized = extract_answer(str(gt)) if "<answer>" in str(gt) else str(gt).strip()
+                    if str(pred).strip() == gt_normalized:
                         is_correct = True
                         correct_count += 1
 
