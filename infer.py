@@ -74,11 +74,12 @@ def parse_args():
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed for reproducibility')
 
-    # CoT options
-    parser.add_argument('--enable_cot', action='store_true',
-                        help='Enable Chain-of-Thought reasoning with image generation')
+    # Inference mode
+    parser.add_argument('--mode', type=str, default='qa',
+                        choices=['qa', 'interleaved_cot', 'text_cot'],
+                        help='Inference mode: qa (direct QA), interleaved_cot (CoT with image generation), text_cot (pure text CoT)')
     parser.add_argument('--max_cot_iterations', type=int, default=10,
-                        help='Maximum number of CoT iterations (default: 10)')
+                        help='Maximum number of CoT iterations (default: 10, only for interleaved_cot)')
 
     # Inference hyperparameters
     parser.add_argument('--do_sample', type=bool, default=True,
@@ -112,7 +113,7 @@ def parse_args():
     parser.add_argument(
         '--save_cot_artifacts',
         action='store_true',
-        help='Save CoT intermediate images and metadata (only effective when --enable_cot is set).',
+        help='Save CoT intermediate images and metadata (only effective when --mode=interleaved_cot is set).',
     )
 
     return parser.parse_args()
@@ -653,7 +654,7 @@ def run_bagel_inference(
     checkpoint_file: str = "model_bf16.safetensors",
     max_mem_per_gpu: str = "80GiB",
     seed: int = 42,
-    enable_cot: bool = False,
+    mode: str = "qa",
     max_cot_iterations: int = 10,
     save_cot_artifacts: bool = False,
     do_sample: bool = True,
@@ -683,7 +684,7 @@ def run_bagel_inference(
         checkpoint_file=checkpoint_file,
         max_mem_per_gpu=max_mem_per_gpu,
         seed=seed,
-        enable_cot=enable_cot,
+        mode=mode,
         max_cot_iterations=max_cot_iterations,
         save_cot_artifacts=save_cot_artifacts,
         do_sample=do_sample,
@@ -750,7 +751,7 @@ def _run_bagel_with_args(args) -> None:
     torch.backends.cudnn.benchmark = False
 
     # Create output directory only when CoT artifacts are requested
-    if getattr(args, "enable_cot", False) and getattr(args, "save_cot_artifacts", False):
+    if mode == "interleaved_cot" and getattr(args, "save_cot_artifacts", False):
         os.makedirs(args.output_dir, exist_ok=True)
 
     # Setup model
@@ -780,14 +781,22 @@ def _run_bagel_with_args(args) -> None:
         max_think_token_n=args.max_think_token_n,
     )
 
-    # System prompts
-    if args.enable_cot:
+    # System prompts based on mode
+    mode = getattr(args, "mode", "qa")
+    if mode == "interleaved_cot":
         system_prompt = (
             "You are an AI reasoning assistant capable of step-by-step interleaved text and visual chain of thought. "
             "Wrap your reasoning with <think></think> tokens. "
             "Provide your final answer in the foramt '<answer>Final Answer: <answer here></answer>'."
         )
+    elif mode == "text_cot":
+        system_prompt = (
+            "You are an AI reasoning assistant capable of step-by-step text chain of thought. "
+            "Wrap your reasoning with <think></think> tokens. "
+            "Provide your final answer in the format '<answer>Final Answer: <answer here></answer>'."
+        )
     else:
+        # qa mode (default)
         system_prompt = (
             "You are a visual question answering assistant. "
             "Answer the question directly in the format '<answer>Final Answer: <answer here></answer>'."
@@ -808,7 +817,7 @@ def _run_bagel_with_args(args) -> None:
     print(f"Loaded {total_samples} samples")
     if resume_from > 0:
         print(f"Resuming from sample index {resume_from} (already processed: {resume_from}/{total_samples})")
-    print(f"CoT mode: {'Enabled' if args.enable_cot else 'Disabled'}")
+    print(f"Inference mode: {mode}")
 
     # Process samples
     success_count = 0
@@ -847,8 +856,11 @@ def _run_bagel_with_args(args) -> None:
                     orig_q, sample, benchmark, coord_format
                 )
 
-            # Choose processing function based on CoT mode
-            if args.enable_cot:
+            # Choose processing function based on mode
+            # - interleaved_cot: CoT with image generation (process_sample_cot)
+            # - text_cot: pure text CoT, no image generation (process_sample_simple)
+            # - qa: direct QA (process_sample_simple)
+            if mode == "interleaved_cot":
                 result = process_sample_cot(
                     sample=sample,
                     inferencer=inferencer,
@@ -889,7 +901,7 @@ def _run_bagel_with_args(args) -> None:
 
                     print(f"{status} - Predicted: {pred}")
                     print(f"  Ground truth: {gt}")
-                    if args.enable_cot:
+                    if mode == "interleaved_cot":
                         print(f"  Generated {len(result.get('generated_images', []))} images")
                         print(f"  Reasoning steps: {len(result.get('reasoning_steps', []))}")
             else:
@@ -931,7 +943,7 @@ def _run_bagel_with_args(args) -> None:
         print(f"Correct answers: {correct_count}")
         print(f"Accuracy: {accuracy:.2f}%")
     print(f"Results saved to: {args.output_file}")
-    if args.enable_cot and getattr(args, "save_cot_artifacts", False):
+    if mode == "interleaved_cot" and getattr(args, "save_cot_artifacts", False):
         print(f"Generated images and metadata saved to: {args.output_dir}")
 
 
@@ -958,7 +970,7 @@ def main():
         checkpoint_file=args.checkpoint_file,
         max_mem_per_gpu=args.max_mem_per_gpu,
         seed=args.seed,
-        enable_cot=args.enable_cot,
+        mode=args.mode,
         max_cot_iterations=args.max_cot_iterations,
         do_sample=args.do_sample,
         text_temperature=args.text_temperature,
