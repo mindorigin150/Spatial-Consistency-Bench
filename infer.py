@@ -750,6 +750,9 @@ def _run_bagel_with_args(args) -> None:
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
+    # Resolve mode early so it can be used throughout this function
+    mode = getattr(args, "mode", "qa")
+
     # Create output directory only when CoT artifacts are requested
     if mode == "interleaved_cot" and getattr(args, "save_cot_artifacts", False):
         os.makedirs(args.output_dir, exist_ok=True)
@@ -782,7 +785,6 @@ def _run_bagel_with_args(args) -> None:
     )
 
     # System prompts based on mode
-    mode = getattr(args, "mode", "qa")
     if mode == "interleaved_cot":
         system_prompt = (
             "You are an AI reasoning assistant capable of step-by-step interleaved text and visual chain of thought. "
