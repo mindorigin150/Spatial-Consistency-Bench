@@ -44,7 +44,7 @@
   - `--results-dir`：默认 `data/results`。
   - `--data-root`：数据根目录，供 `tasks.yaml` 中相对路径拼接使用。
 - 模式相关：
-  - `--mode`：默认 `raw_qa`，保留原有模式。
+  - `--mode`：默认 `qa`，保留原有模式。
 
 注意：对原有用户常用参数（比如 `--model`、`--tasks`）要保持兼容，新增参数尽量不改变其语义。
 
@@ -135,7 +135,7 @@ for task in selected_tasks:
 1. 保留一个最接近原用法的命令，例如：
 
    ```bash
-   python run_benchmark.py --model <MODEL_PATH> --tasks tasks.yaml --mode raw_qa
+   python run_benchmark.py --model <MODEL_PATH> --tasks tasks.yaml --mode qa
    ```
 
    该命令默认：

@@ -258,7 +258,7 @@ class InferenceEngine:
 # Global defaults
 defaults:
   image_root: /path/to/images
-  mode: raw_qa
+  mode: qa
   batch_size: 64
 
 # Benchmark-specific defaults

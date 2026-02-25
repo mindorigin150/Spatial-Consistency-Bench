@@ -187,7 +187,7 @@ def main() -> None:
     ap.add_argument(
         "--mode",
         type=str,
-        choices=["ffr", "raw_qa"],
+        choices=["qa", "text_cot", "interleaved_cot"],
         help="推理模式，默认从 tasks.yaml 的 defaults.mode 读取",
     )
     ap.add_argument("--batch-size", type=int, default=64)
@@ -222,7 +222,7 @@ def main() -> None:
     if not tasks:
         raise SystemExit("No tasks to run after applying filters.")
 
-    global_mode = args.mode or defaults.get("mode", "raw_qa")
+    global_mode = args.mode or defaults.get("mode", "qa")
     model_name = args.model.strip("/").split("/")[-1]
     model_config = _build_model_config(args)
 
@@ -247,7 +247,7 @@ def main() -> None:
         adapter.prepare_inputs(task_cfg, output_jsonl=input_jsonl)
 
         # 2) 推理：写预测 JSONL（按 mode 区分，避免不同模式覆盖）
-        # 若 task_name 已经带上了模式后缀（如 *_ffr），则不再重复追加
+        # 若 task_name 已经带上了模式后缀（如 *_text_cot），则不再重复追加
         suffix = f"_{mode}"
         if task_name.endswith(suffix):
             pred_task_name = task_name
@@ -352,7 +352,7 @@ def main() -> None:
             model_name=model_name,
             benchmark=benchmark,
         )
-        # 在文件名中加入 mode 后缀，例如 spatial_consistency_raw_qa.json
+        # 在文件名中加入 mode 后缀，例如 spatial_consistency_qa.json
         if global_mode:
             base, ext = os.path.splitext(out_path)
             out_path = f"{base}_{global_mode}{ext}"

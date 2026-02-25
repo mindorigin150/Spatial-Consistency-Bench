@@ -232,7 +232,7 @@ CLI 层通过 `--engine` 参数选择使用哪一种引擎，例如 `--engine vl
   - `--outputs-dir`: 默认为 `data/outputs`。
   - `--results-dir`: 默认为 `data/results`。
 - 模式相关：
-  - `--mode`: 例如 `raw_qa` / `ffr` 等，可以复用当前 Spatial-Consistency 的模式。
+  - `--mode`: 例如 `qa` / `text_cot` / `interleaved_cot` 等推理模式。
 
 ### 6.2 执行流程
 
@@ -289,7 +289,7 @@ python run_benchmark.py \
 - `image_root`：图片根目录（相对或绝对路径，尽量避免机器特定路径）。
 - 可选的评估/模式设置：
   - `eval_type`、`metric_set` 等，用于告诉 adapter 如何评估。
-  - `mode`：如 `raw_qa` / `ffr`，用于影响 prompt 或解析规则。
+  - `mode`：如 `qa` / `text_cot` / `interleaved_cot`，用于影响 prompt 或解析规则。
 
 原则：**所有具体路径都尽量收敛到 `tasks.yaml`，避免在代码中硬编码机器路径**。
 

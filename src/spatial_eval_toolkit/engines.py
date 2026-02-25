@@ -124,7 +124,7 @@ def run_inference(
     input_jsonl: str,
     output_jsonl: str,
     image_root: Optional[str] = None,
-    mode: str = "raw_qa",
+    mode: str = "qa",
     extra_args: Optional[Dict[str, Any]] = None,
 ) -> None:
     """统一的推理调度入口。
@@ -134,7 +134,7 @@ def run_inference(
     - input_jsonl: 统一 JSONL 输入路径。
     - output_jsonl: 带模型输出的 JSONL 输出路径。
     - image_root: 图片根目录，可为 None。
-    - mode: 模式标记（例如 "raw_qa" / "ffr"），具体含义由引擎解释。
+    - mode: 模式标记（例如 "qa" / "text_cot" / "interleaved_cot"），具体含义由引擎解释。
     - extra_args: 额外参数字典，用于补充各引擎的可选配置。
     """
     if extra_args is None:
@@ -197,7 +197,12 @@ def vllm_engine(
     stop_tokens = extra_args.get("stop_tokens") or ["<|im_end|>", "<|endoftext|>"]
     question_field = extra_args.get("question_field", "question")
 
-    system_prompt = THINKING_SYSTEM_PROMPT if mode == "ffr" else RAW_QA_SYSTEM_PROMPT
+    if mode == "interleaved_cot":
+        raise ValueError(
+            "vLLM 引擎不支持 interleaved_cot 模式。"
+            "该模式仅 Bagel 引擎支持，请改用 --engine bagel。"
+        )
+    system_prompt = THINKING_SYSTEM_PROMPT if mode == "text_cot" else RAW_QA_SYSTEM_PROMPT
     tokenizer = llm.get_tokenizer()
 
     ensure_dir(os.path.dirname(output_jsonl))
@@ -377,11 +382,8 @@ def bagel_engine(
     if coord_format:
         kwargs["coord_format"] = coord_format
             
-    if mode == "raw_qa":
-        kwargs["mode"] = "qa"
-    elif mode == "ffr":
-        kwargs["mode"] = "interleaved_cot"
-    elif mode in ("qa", "interleaved_cot", "text_cot"):
+    # 直接透传 mode 给 infer.py（infer.py 本身使用 qa/text_cot/interleaved_cot）
+    if mode in ("qa", "text_cot", "interleaved_cot"):
         kwargs["mode"] = mode
     else:
         raise ValueError(f"Unsupported mode: {mode}")

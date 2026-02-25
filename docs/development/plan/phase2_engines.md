@@ -47,7 +47,7 @@
        input_jsonl: str,
        output_jsonl: str,
        image_root: str | None = None,
-       mode: str = "raw_qa",
+       mode: str = "qa",
        extra_args: Dict[str, Any] | None = None,
    ) -> None:
        ...

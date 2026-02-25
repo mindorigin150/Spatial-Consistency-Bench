@@ -1,14 +1,14 @@
 defaults:
-  mode: ffr
+  mode: text_cot
   benchmark: crosspoint
   image_root: /Spatial-Consistency-Bench/CrossPoint/data/images
 
 tasks:
-  - name: crosspoint_relative_1_ffr
+  - name: crosspoint_relative_1000_text_cot
     benchmark: crosspoint
     # CrossPoint 适配器读取 input_path / input_paths
     input_path: /Spatial-Consistency-Bench/CrossPoint/data/images
     eval_type: coordinate_and_choice
     question_field: question
     gt_field: gt_answer
-    coord_format: relative_1
+    coord_format: relative_1000

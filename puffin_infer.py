@@ -128,7 +128,7 @@ def infer_file(model, question_file, output_jsonl, mode, image_root=None,
 
     samples_bar = tqdm(total=total, desc=f"Samples {os.path.basename(question_file)}", position=0, leave=True)
 
-    instr = THINKING_INSTRUCTION if mode == "ffr" else RAW_QA_INSTRUCTION
+    instr = THINKING_INSTRUCTION if mode in ("text_cot", "interleaved_cot") else RAW_QA_INSTRUCTION
 
     try:
         for item in load_jsonl(question_file):
@@ -182,7 +182,7 @@ def main():
     ap.add_argument("--checkpoint", type=str, required=True, help="Puffin checkpoint .pth")
     ap.add_argument("--tasks", type=str, required=True, help="tasks.yaml")
     ap.add_argument("--results-dir", type=str, default="results")
-    ap.add_argument("--mode", type=str, choices=["ffr", "raw_qa"], default="raw_qa")
+    ap.add_argument("--mode", type=str, choices=["qa", "text_cot", "interleaved_cot"], default="qa")
     ap.add_argument("--image-size", type=int, default=1024)
     ap.add_argument("--max-new-tokens", type=int, default=128)
     ap.add_argument("--device", type=str, default="cuda")

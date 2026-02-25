@@ -47,7 +47,7 @@
   - `--outputs-dir`: 细粒度输出目录根，默认 `data/outputs`；
   - `--results-dir`: 汇总结果目录根，默认 `data/results`。
 - 推理相关（vLLM 主要使用）：
-  - `--mode`: 推理模式，当前主要有 `raw_qa` / `ffr`，默认从 `tasks.yaml` 的 `defaults.mode` 读取；
+  - `--mode`: 推理模式，当前主要有 `qa` / `text_cot` / `interleaved_cot`，默认从 `tasks.yaml` 的 `defaults.mode` 读取；
   - `--batch-size`: 批大小；
   - `--temperature`: 采样温度；
   - `--max-tokens`: 最大生成 token 数；

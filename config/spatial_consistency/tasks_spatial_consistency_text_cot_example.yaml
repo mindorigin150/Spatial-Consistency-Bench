@@ -1,12 +1,12 @@
 defaults:
-  # 统一推理模式（可选：raw_qa / ffr），也可以在单个 task 覆盖
-  mode: ffr
+  # 统一推理模式（可选：qa / text_cot / interleaved_cot），也可以在单个 task 覆盖
+  mode: text_cot
   benchmark: spatial_consistency
   # 图片根目录，建议使用相对路径 + CLI 的 --data-root 控制
   image_root: /interleaved-co3d
 
 tasks:
-  - name: camera_pose_ffr
+  - name: camera_pose_text_cot
     benchmark: spatial_consistency
     # Spatial-Consistency 适配器优先使用 test_files / file_root
     test_files:
@@ -18,7 +18,7 @@ tasks:
     question_field: question
     gt_field: gt_answer
 
-  - name: view_synthesis_ffr
+  - name: view_synthesis_text_cot
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/jsonl/view_synthesis_test_1.jsonl
@@ -26,7 +26,7 @@ tasks:
     question_field: question
     gt_field: gt_answer
 
-  - name: point_matching_ffr
+  - name: point_matching_text_cot
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/jsonl/point_matching_test_1.jsonl
@@ -34,7 +34,7 @@ tasks:
     question_field: question
     gt_field: gt_answer
 
-  - name: depth_estimation_ffr
+  - name: depth_estimation_text_cot
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/jsonl/depth_estimation_test_1.jsonl
@@ -42,7 +42,7 @@ tasks:
     question_field: question
     gt_field: gt_answer
 
-  - name: identity_matching_ffr
+  - name: identity_matching_text_cot
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/jsonl/identity_matching_test_1.jsonl
@@ -51,4 +51,3 @@ tasks:
     eval_type: choice
     question_field: question
     gt_field: gt_answer
-

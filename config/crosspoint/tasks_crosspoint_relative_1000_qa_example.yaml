@@ -1,10 +1,10 @@
 defaults:
-  mode: raw_qa
+  mode: qa
   benchmark: crosspoint
   image_root: /Spatial-Consistency-Bench/CrossPoint/data/images
 
 tasks:
-  - name: crosspoint_relative_1000_rawqa
+  - name: crosspoint_relative_1000_qa
     benchmark: crosspoint
     # CrossPoint 适配器读取 input_path / input_paths
     input_path: /Spatial-Consistency-Bench/CrossPoint/data/images
