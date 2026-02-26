@@ -146,9 +146,9 @@ def main() -> None:
     ap.add_argument(
         "--engine",
         type=str,
-        default="vllm",
+        default="bagel",
         choices=["vllm", "bagel"],
-        help="推理引擎类型（默认 vllm）",
+        help="推理引擎类型（默认 bagel）",
     )
     # 任务与配置
     ap.add_argument("--tasks", type=str, default="tasks.yaml", help="任务配置文件路径")
