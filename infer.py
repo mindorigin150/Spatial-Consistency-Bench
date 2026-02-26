@@ -18,6 +18,8 @@ from PIL import Image
 import torch
 from accelerate import infer_auto_device_map, load_checkpoint_and_dispatch, init_empty_weights
 
+from spatial_eval_toolkit.utils import guess_letter_from_pred, parse_options_from_question
+
 
 # -----------------------------------------------------------------------------
 # Bagel-Zebra-CoT 子模块路径注入
@@ -894,7 +896,17 @@ def _run_bagel_with_args(args) -> None:
                     evaluated_count += 1
                     # Normalize gt: strip <answer>...</answer> tags if present
                     gt_normalized = extract_answer(str(gt)) if "<answer>" in str(gt) else str(gt).strip()
-                    if str(pred).strip() == gt_normalized:
+                    # Parse options from question for fuzzy letter matching
+                    question_text = result.get('question', '')
+                    options_map = parse_options_from_question(question_text)
+                    pred_letter = guess_letter_from_pred(str(pred).strip(), options_map)
+                    gt_letter = guess_letter_from_pred(gt_normalized, options_map)
+                    # Compare extracted letters; fall back to exact string match
+                    if pred_letter and gt_letter:
+                        if pred_letter == gt_letter:
+                            is_correct = True
+                            correct_count += 1
+                    elif str(pred).strip() == gt_normalized:
                         is_correct = True
                         correct_count += 1
 
