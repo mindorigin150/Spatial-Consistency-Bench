@@ -430,8 +430,8 @@ def main():
     print('=' * 60)
 
     for run_mode in modes:
-        # When there is only one run mode, keep filenames clean (no suffix).
-        suffix = '' if len(modes) == 1 else f'_{run_mode}'
+        # Always include run_mode in filename to avoid overwrites across modes.
+        suffix = f'_{run_mode}'
         print(f'\n{"─" * 60}')
         print(f'  Run mode: {get_run_mode_display(run_mode)}')
         print(f'{"─" * 60}')
