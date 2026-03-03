@@ -21,6 +21,7 @@ except Exception:  # noqa: BLE001
     LLM = None  # type: ignore[assignment]
 
 from .benchmarks import get_adapter
+from .config import load_model_config
 from .engines import run_inference
 from .utils import (
     build_benchmark_results_path,
@@ -93,8 +94,10 @@ def _filter_tasks(
     return tasks
 
 
-def _build_model_config(args: argparse.Namespace) -> Dict[str, Any]:
+def _build_model_config(args: argparse.Namespace, model_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """根据已加载的 YAML 配置构建 model_config dict。"""
     model_name = args.model
+
     if args.engine == "vllm":
         if LLM is None:
             raise ImportError(
@@ -102,31 +105,35 @@ def _build_model_config(args: argparse.Namespace) -> Dict[str, Any]:
                 " 请先安装 vllm（例如 `pip install vllm`），"
                 "或者改用 `--engine bagel`。"
             )
+        init_cfg = model_cfg.get("model_init", {})
         llm = LLM(
             model=model_name,
-            trust_remote_code=True,
-            tensor_parallel_size=args.tensor_parallel_size,
-            max_model_len=65536,
-            dtype="bfloat16",
-            gpu_memory_utilization=0.9,
-            mm_processor_cache_gb=0,
-            enforce_eager=True,
+            trust_remote_code=init_cfg.get("trust_remote_code", True),
+            tensor_parallel_size=init_cfg.get("tensor_parallel_size", 1),
+            max_model_len=init_cfg.get("max_model_len", 65536),
+            dtype=init_cfg.get("dtype", "bfloat16"),
+            gpu_memory_utilization=init_cfg.get("gpu_memory_utilization", 0.9),
+            mm_processor_cache_gb=init_cfg.get("mm_processor_cache_gb", 0),
+            enforce_eager=init_cfg.get("enforce_eager", True),
         )
+        inf_cfg = model_cfg.get("inference", {})
         return {
             "llm": llm,
             "model": model_name,
-            "batch_size": args.batch_size,
-            "temperature": args.temperature,
-            "max_tokens": args.max_tokens,
+            "batch_size": inf_cfg.get("batch_size", 64),
+            "temperature": inf_cfg.get("temperature", 0.0),
+            "max_tokens": inf_cfg.get("max_tokens", 2048),
+            "_model_cfg": model_cfg,   # 完整配置透传
         }
+
     if args.engine == "bagel":
-        cfg: Dict[str, Any] = {
+        dp_cfg = model_cfg.get("data_parallel", {})
+        return {
             "model_path": model_name,
+            "num_workers": dp_cfg.get("num_workers", 1),
+            "_model_cfg": model_cfg,   # 完整配置透传
         }
-        # Bagel 专用参数（如数据并行 worker 数）
-        if getattr(args, "bagel_num_workers", None) is not None:
-            cfg["num_workers"] = args.bagel_num_workers
-        return cfg
+
     raise ValueError(f"Unknown engine: {args.engine!r}")
 
 
@@ -149,6 +156,12 @@ def main() -> None:
         default="bagel",
         choices=["vllm", "bagel"],
         help="推理引擎类型（默认 bagel）",
+    )
+    ap.add_argument(
+        "--model-config",
+        type=str,
+        default=None,
+        help="模型配置 YAML 路径（默认 config/model/{engine}.yaml）",
     )
     # 任务与配置
     ap.add_argument("--tasks", type=str, default="tasks.yaml", help="任务配置文件路径")
@@ -183,28 +196,12 @@ def main() -> None:
         default="data/results",
         help="统一汇总结果目录根（默认 data/results）",
     )
-    # 推理与模式（兼容旧参数）
+    # 推理模式
     ap.add_argument(
         "--mode",
         type=str,
         choices=["qa", "text_cot", "interleaved_cot"],
         help="推理模式，默认从 tasks.yaml 的 defaults.mode 读取",
-    )
-    ap.add_argument("--batch-size", type=int, default=64)
-    ap.add_argument("--temperature", type=float, default=0.0)
-    ap.add_argument("--max-tokens", type=int, default=2048)
-    ap.add_argument("--tensor-parallel-size", type=int, default=1)
-    # Bagel 相关参数
-    ap.add_argument(
-        "--bagel-num-workers",
-        type=int,
-        default=1,
-        help="Bagel 数据并行 worker 数（默认为 1，表示不分片）",
-    )
-    ap.add_argument(
-        "--bagel-save-cot-artifacts",
-        action="store_true",
-        help="对于启用 CoT 的 Bagel 推理，是否保存中间推理图像和元数据（默认不保存）。",
     )
     ap.add_argument(
         "--force",
@@ -212,6 +209,9 @@ def main() -> None:
         help="若指定，则无视已有输出文件，强制重新推理",
     )
     args = ap.parse_args()
+
+    # 加载模型配置 YAML
+    model_cfg = load_model_config(args.engine, args.model_config)
 
     defaults, tasks = _load_tasks(args.tasks)
     _apply_data_root(tasks, args.data_root)
@@ -224,7 +224,7 @@ def main() -> None:
 
     global_mode = args.mode or defaults.get("mode", "qa")
     model_name = args.model.strip("/").split("/")[-1]
-    model_config = _build_model_config(args)
+    model_config = _build_model_config(args, model_cfg)
 
     summaries: Dict[str, Dict[str, Any]] = {}
 
@@ -301,8 +301,6 @@ def main() -> None:
             if resume_from > 0:
                 extra["resume_from"] = resume_from
             if args.engine == "bagel":
-                # 将 Bagel 数据并行配置从 CLI 传入引擎
-                extra["num_workers"] = args.bagel_num_workers
                 # 统一 Bagel 生成图片/元数据的输出目录到 outputs-dir 体系下
                 # 路径示例：data/outputs/<model_name>/<benchmark>/<task_name>_<mode>_images/
                 extra["output_dir"] = os.path.join(
@@ -311,8 +309,6 @@ def main() -> None:
                     benchmark,
                     f"{pred_task_name}_images",
                 )
-                if args.bagel_save_cot_artifacts:
-                    extra["save_cot_artifacts"] = True
             run_inference(
                 engine=args.engine,
                 model_config=model_config,

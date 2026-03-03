@@ -10,7 +10,7 @@ import os
 import sys
 import json
 import argparse
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from tqdm import tqdm
 import re
 
@@ -51,6 +51,25 @@ from modeling.autoencoder import load_ae
 from inferencer import InterleaveInferencer
 
 
+# --- 硬编码 fallback system prompts（当 YAML 未配置时使用） ---
+_DEFAULT_SYSTEM_PROMPTS = {
+    "qa": (
+        "You are a visual question answering assistant. "
+        "Answer the question directly in the format '<answer>Final Answer: <answer here></answer>'."
+    ),
+    "text_cot": (
+        "You are an AI reasoning assistant capable of step-by-step text chain of thought. "
+        "Wrap your reasoning with <think></think> tokens. "
+        "Provide your final answer in the format '<answer>Final Answer: <answer here></answer>'."
+    ),
+    "interleaved_cot": (
+        "You are an AI reasoning assistant capable of step-by-step interleaved text and visual chain of thought. "
+        "Wrap your reasoning with <think></think> tokens. "
+        "Provide your final answer in the format '<answer>Final Answer: <answer here></answer>'."
+    ),
+}
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description='Batch inference for Bagel-Zebra-CoT')
     parser.add_argument('--model_path', type=str, required=True,
@@ -69,37 +88,11 @@ def parse_args():
                         help='Path to output JSONL file')
     parser.add_argument('--output_dir', type=str, default='inference_outputs',
                         help='Directory to save generated images and metadata')
-    parser.add_argument('--checkpoint_file', type=str, default='model_bf16.safetensors',
-                        help='Checkpoint file name (default: model_bf16.safetensors)')
-    parser.add_argument('--max_mem_per_gpu', type=str, default='48GiB',
-                        help='Maximum memory per GPU (default: 48GiB)')
-    parser.add_argument('--seed', type=int, default=42,
-                        help='Random seed for reproducibility')
 
     # Inference mode
     parser.add_argument('--mode', type=str, default='qa',
                         choices=['qa', 'interleaved_cot', 'text_cot'],
                         help='Inference mode: qa (direct QA), interleaved_cot (CoT with image generation), text_cot (pure text CoT)')
-    parser.add_argument('--max_cot_iterations', type=int, default=10,
-                        help='Maximum number of CoT iterations (default: 10, only for interleaved_cot)')
-
-    # Inference hyperparameters
-    parser.add_argument('--do_sample', type=bool, default=True,
-                        help='Whether to use sampling')
-    parser.add_argument('--text_temperature', type=float, default=0.3,
-                        help='Temperature for text generation')
-    parser.add_argument('--cfg_text_scale', type=float, default=4.0,
-                        help='CFG scale for text')
-    parser.add_argument('--cfg_img_scale', type=float, default=2.0,
-                        help='CFG scale for image')
-    parser.add_argument('--num_timesteps', type=int, default=50,
-                        help='Number of timesteps for diffusion')
-    parser.add_argument('--timestep_shift', type=float, default=3.0,
-                        help='Timestep shift')
-    parser.add_argument('--cfg_renorm_min', type=float, default=0.0,
-                        help='CFG renorm min')
-    parser.add_argument('--cfg_renorm_type', type=str, default='text_channel',
-                        help='CFG renorm type')
 
     # Logging
     parser.add_argument('--quiet', action='store_true',
@@ -118,13 +111,35 @@ def parse_args():
         help='Save CoT intermediate images and metadata (only effective when --mode=interleaved_cot is set).',
     )
 
+    # Resume support
+    parser.add_argument('--resume_from', type=int, default=None,
+                        help='Resume from this sample index (skip already processed samples)')
+
+    # Model config YAML (new)
+    parser.add_argument('--model_config', type=str, default=None,
+                        help='Path to model config YAML (default: config/model/bagel.yaml)')
+
     return parser.parse_args()
 
 
-def setup_model(args):
-    """Initialize and load the model"""
+def setup_model(args, arch_config: Optional[Dict[str, Any]] = None):
+    """Initialize and load the model.
+
+    Args:
+        args: Namespace with model_path, base_model_path, num_gpus, checkpoint_file, max_mem_per_gpu.
+        arch_config: Optional architecture config dict from YAML (architecture section).
+                     When provided, overrides hardcoded architecture constants.
+    """
+    if arch_config is None:
+        arch_config = {}
+
+    llm_arch = arch_config.get("llm", {})
+    vit_arch = arch_config.get("vit", {})
+    conn_arch = arch_config.get("connector", {})
+    lat_arch = arch_config.get("latent", {})
+
     checkpoint_dir = args.model_path
-    
+
     # Determine where to load configs from
     # If base_model_path is specified, use it for configs; otherwise use model_path
     if args.base_model_path is not None:
@@ -132,14 +147,14 @@ def setup_model(args):
         print(f"Loading configs from: {config_dir}")
     else:
         config_dir = checkpoint_dir
-    
+
     # Determine checkpoint file path
     # Try model.safetensors first (training checkpoint), then fall back to specified checkpoint_file
     if os.path.exists(os.path.join(checkpoint_dir, "model.safetensors")):
         checkpoint_file = "model.safetensors"
     else:
         checkpoint_file = args.checkpoint_file
-    
+
     checkpoint_path = os.path.join(checkpoint_dir, checkpoint_file)
 
     print(f"Loading model checkpoint from: {checkpoint_dir}")
@@ -155,26 +170,26 @@ def setup_model(args):
 
     # Load configs from config_dir
     llm_config = Qwen2Config.from_json_file(os.path.join(config_dir, "llm_config.json"))
-    llm_config.qk_norm = True
-    llm_config.tie_word_embeddings = False
-    llm_config.layer_module = "Qwen2MoTDecoderLayer"
+    llm_config.qk_norm = llm_arch.get("qk_norm", True)
+    llm_config.tie_word_embeddings = llm_arch.get("tie_word_embeddings", False)
+    llm_config.layer_module = llm_arch.get("layer_module", "Qwen2MoTDecoderLayer")
 
     vit_config = SiglipVisionConfig.from_json_file(os.path.join(config_dir, "vit_config.json"))
-    vit_config.rope = False
+    vit_config.rope = vit_arch.get("rope", False)
     vit_config.num_hidden_layers = vit_config.num_hidden_layers - 1
 
     vae_model, vae_config = load_ae(local_path=os.path.join(config_dir, "ae.safetensors"))
 
     config = BagelConfig(
-        visual_gen=True,
-        visual_und=True,
+        visual_gen=arch_config.get("visual_gen", True),
+        visual_und=arch_config.get("visual_und", True),
         llm_config=llm_config,
         vit_config=vit_config,
         vae_config=vae_config,
-        vit_max_num_patch_per_side=70,
-        connector_act='gelu_pytorch_tanh',
-        latent_patch_size=2,
-        max_latent_size=64,
+        vit_max_num_patch_per_side=vit_arch.get("vit_max_num_patch_per_side", 70),
+        connector_act=conn_arch.get("act", "gelu_pytorch_tanh"),
+        latent_patch_size=lat_arch.get("patch_size", 2),
+        max_latent_size=lat_arch.get("max_size", 64),
     )
 
     # Create model with empty weights
@@ -189,9 +204,11 @@ def setup_model(args):
     tokenizer = Qwen2Tokenizer.from_pretrained(config_dir)
     tokenizer, new_token_ids, _ = add_special_tokens(tokenizer)
 
-    # Image transforms
-    vae_transform = ImageTransform(1024, 512, 16)
-    vit_transform = ImageTransform(980, 512, 14)
+    # Image transforms (from YAML or defaults)
+    vae_tf = arch_config.get("vae_transform", [1024, 512, 16])
+    vit_tf = arch_config.get("vit_transform", [980, 512, 14])
+    vae_transform = ImageTransform(*vae_tf)
+    vit_transform = ImageTransform(*vit_tf)
 
     # Device mapping
     print("Setting up device mapping...")
@@ -202,16 +219,16 @@ def setup_model(args):
         dtype=torch.bfloat16,
     )
 
-    # Handle same-device modules
-    same_device_modules = [
+    # Handle same-device modules (from YAML or defaults)
+    same_device_modules = arch_config.get("same_device_modules", [
         'language_model.model.embed_tokens',
         'time_embedder',
         'latent_pos_embed',
         'vae2llm',
         'llm2vae',
         'connector',
-        'vit_pos_embed'
-    ]
+        'vit_pos_embed',
+    ])
 
     if num_gpus == 1:
         first_device = device_map.get(same_device_modules[0], "cuda:0")
@@ -268,7 +285,7 @@ def load_question(sample: Dict[str, Any]) -> str:
     """
     Extract quesitons from sample
     Supporting formats:
-    
+
     1. Question
     2. question
     3. input_prompt
@@ -288,7 +305,7 @@ def load_gt_answer(sample: Dict[str, Any]) -> str:
     """
     Extract ground truth answer from sample
     Supporting formats:
-    
+
     1. gt_answer
     2. Final Answer
     """
@@ -305,18 +322,18 @@ def load_gt_answer(sample: Dict[str, Any]) -> str:
 
 def get_sample_image_paths(sample: Dict[str, Any]) -> List[str]:
     """Resolve image paths for a sample.
-    
+
     Fixed Logic:
-    1) Parse `question` to find specific image keys (e.g., [image_A]). 
-       This ensures we ONLY load images that are part of the prompt, 
+    1) Parse `question` to find specific image keys (e.g., [image_A]).
+       This ensures we ONLY load images that are part of the prompt,
        excluding 'reasoning_image' which are for training only.
     2) If no keys found in text, fallback to `images` field (legacy support),
        but explicitly filter out 'reasoning' keys.
     """
-    
+
     # 获取问题文本
     # 假设 load_question 是你自定义的函数，如果没有，使用 sample.get("question", ...)
-    # question = load_question(sample) 
+    # question = load_question(sample)
     question = sample.get("question", sample.get("input_prompt", "")) or ""
     # --- 策略 1: 基于文本解析 (Inference 时的正确做法) ---
     # 提取 <image_start>[key]<image_end> 中的 key
@@ -325,10 +342,10 @@ def get_sample_image_paths(sample: Dict[str, Any]) -> List[str]:
     # 如果在文本中找到了引用，就只加载这些引用的图片
     if image_keys_in_text:
         image_paths: List[str] = []
-        
+
         # 图片路径可能直接在 sample 根目录，也可能在 sample['images'] 字典里
         images_source = sample.get("images", sample)
-        
+
         for key in image_keys_in_text:
             # 尝试从 images 字典中获取
             if isinstance(images_source, dict) and key in images_source:
@@ -338,7 +355,7 @@ def get_sample_image_paths(sample: Dict[str, Any]) -> List[str]:
                 image_paths.append(sample[key])
             else:
                 print(f"Warning: Image key '{key}' found in question text but missing in data dictionary for id: {sample.get('id')}")
-        
+
         return image_paths
     # --- 策略 2: 兜底策略 (Fallback) ---
     # 如果文本里没有标签 (可能是旧数据)，则加载 images 字段
@@ -348,7 +365,7 @@ def get_sample_image_paths(sample: Dict[str, Any]) -> List[str]:
             # Dict format: {"image_1": "path...", "reasoning_image": "path..."}
             # 关键修复：在这里过滤掉 key 中包含 "reasoning" 的图片
             return [
-                path for key, path in explicit_images.items() 
+                path for key, path in explicit_images.items()
                 if "reasoning" not in key
             ]
         else:
@@ -480,7 +497,7 @@ def process_sample_cot(
     sample_id = sample.get('id', sample.get('idx', 'unknown'))
     # question = sample.get('question', sample.get('input_prompt', ''))
     question = load_question(sample)
-    
+
     image_paths = get_sample_image_paths(sample)
     # gt_answer = sample.get('gt_answer', '')
     gt_answer = load_gt_answer(sample)
@@ -652,6 +669,7 @@ def run_bagel_inference(
     output_file: str,
     image_base_dir: str = ".",
     output_dir: str = "inference_outputs",
+    # 所有超参保留函数签名（便于独立调用），但默认值与 YAML 一致
     num_gpus: int | None = None,
     checkpoint_file: str = "model_bf16.safetensors",
     max_mem_per_gpu: str = "80GiB",
@@ -673,6 +691,7 @@ def run_bagel_inference(
     verbose: bool = True,
     base_model_path: str | None = None,
     max_think_token_n: int = 1000,
+    model_yaml_config: dict | None = None,    # ← 新增：完整 YAML 配置
 ) -> None:
     """供外部（如 engines.py）调用的 Bagel 批量推理入口。"""
     args = argparse.Namespace(
@@ -703,6 +722,7 @@ def run_bagel_inference(
         verbose=verbose,
         quiet=not verbose,
         max_think_token_n=max_think_token_n,
+        model_yaml_config=model_yaml_config,
     )
     _run_bagel_with_args(args)
 
@@ -739,6 +759,13 @@ def _augment_crosspoint_question(
 
 def _run_bagel_with_args(args) -> None:
     verbose = getattr(args, "verbose", not getattr(args, "quiet", False))
+
+    # 读取 YAML 配置（如果通过 model_yaml_config 传入）
+    yaml_cfg = getattr(args, "model_yaml_config", None) or {}
+    arch_cfg = yaml_cfg.get("architecture", {})
+    inf_cfg = yaml_cfg.get("inference", {})
+    prompts_cfg = yaml_cfg.get("system_prompts", {})
+
     # Set random seed
     import random
     import numpy as np
@@ -759,8 +786,8 @@ def _run_bagel_with_args(args) -> None:
     if mode == "interleaved_cot" and getattr(args, "save_cot_artifacts", False):
         os.makedirs(args.output_dir, exist_ok=True)
 
-    # Setup model
-    model, vae_model, tokenizer, vae_transform, vit_transform, new_token_ids = setup_model(args)
+    # Setup model (pass architecture config from YAML)
+    model, vae_model, tokenizer, vae_transform, vit_transform, new_token_ids = setup_model(args, arch_config=arch_cfg)
 
     # Create inferencer
     inferencer = InterleaveInferencer(
@@ -772,13 +799,13 @@ def _run_bagel_with_args(args) -> None:
         new_token_ids=new_token_ids,
     )
 
-    # Inference hyperparameters
+    # Inference hyperparameters (cfg_interval from YAML, rest from args)
     inference_hyper = dict(
         do_sample=args.do_sample,
         text_temperature=args.text_temperature,
         cfg_text_scale=args.cfg_text_scale,
         cfg_img_scale=args.cfg_img_scale,
-        cfg_interval=[0.0, 1.0],
+        cfg_interval=inf_cfg.get("cfg_interval", [0.0, 1.0]),
         timestep_shift=args.timestep_shift,
         num_timesteps=args.num_timesteps,
         cfg_renorm_min=args.cfg_renorm_min,
@@ -786,25 +813,8 @@ def _run_bagel_with_args(args) -> None:
         max_think_token_n=args.max_think_token_n,
     )
 
-    # System prompts based on mode
-    if mode == "interleaved_cot":
-        system_prompt = (
-            "You are an AI reasoning assistant capable of step-by-step interleaved text and visual chain of thought. "
-            "Wrap your reasoning with <think></think> tokens. "
-            "Provide your final answer in the foramt '<answer>Final Answer: <answer here></answer>'."
-        )
-    elif mode == "text_cot":
-        system_prompt = (
-            "You are an AI reasoning assistant capable of step-by-step text chain of thought. "
-            "Wrap your reasoning with <think></think> tokens. "
-            "Provide your final answer in the format '<answer>Final Answer: <answer here></answer>'."
-        )
-    else:
-        # qa mode (default)
-        system_prompt = (
-            "You are a visual question answering assistant. "
-            "Answer the question directly in the format '<answer>Final Answer: <answer here></answer>'."
-        )
+    # System prompt: 从 YAML 读，fallback 到硬编码默认值
+    system_prompt = prompts_cfg.get(mode, _DEFAULT_SYSTEM_PROMPTS.get(mode, _DEFAULT_SYSTEM_PROMPTS["qa"]))
 
     # Load input data
     print(f"Loading input data from: {args.input_file}")
@@ -975,32 +985,30 @@ def main():
       字段、benchmark 名称等）的边界更清晰。
     """
     args = parse_args()
+
+    # 独立运行时也加载配置
+    yaml_cfg = {}
+    try:
+        from spatial_eval_toolkit.config import load_model_config
+        yaml_cfg = load_model_config("bagel", args.model_config)
+    except ImportError:
+        pass
+
     run_bagel_inference(
         model_path=args.model_path,
         base_model_path=getattr(args, "base_model_path", None),
-        num_gpus=args.num_gpus,
+        num_gpus=getattr(args, "num_gpus", None),
         input_file=args.input_file,
         image_base_dir=args.image_base_dir,
         output_file=args.output_file,
         output_dir=args.output_dir,
-        checkpoint_file=args.checkpoint_file,
-        max_mem_per_gpu=args.max_mem_per_gpu,
-        seed=args.seed,
         mode=args.mode,
-        max_cot_iterations=args.max_cot_iterations,
-        do_sample=args.do_sample,
-        text_temperature=args.text_temperature,
-        cfg_text_scale=args.cfg_text_scale,
-        cfg_img_scale=args.cfg_img_scale,
-        num_timesteps=args.num_timesteps,
-        timestep_shift=args.timestep_shift,
-        cfg_renorm_min=args.cfg_renorm_min,
-        cfg_renorm_type=args.cfg_renorm_type,
         benchmark=getattr(args, "benchmark", None),
         coord_format=getattr(args, "coord_format", None),
         resume_from=getattr(args, "resume_from", None),
         verbose=not getattr(args, "quiet", False),
         save_cot_artifacts=getattr(args, "save_cot_artifacts", False),
+        model_yaml_config=yaml_cfg,
     )
 
 

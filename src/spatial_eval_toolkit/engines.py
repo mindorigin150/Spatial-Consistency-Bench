@@ -180,6 +180,7 @@ def vllm_engine(
     - "llm": 已初始化好的 vllm.LLM 实例
     可选：
     - "batch_size"、"temperature"、"max_tokens" 等推理超参。
+    - "_model_cfg": 完整 YAML 配置，用于读取 stop_tokens/system_prompts 等。
     """
     if SamplingParams is None:
         raise ImportError(
@@ -190,11 +191,16 @@ def vllm_engine(
     if extra_args is None:
         extra_args = {}
 
+    cfg = model_config.get("_model_cfg", {})
+    inf_cfg = cfg.get("inference", {})
+    prompts_cfg = cfg.get("system_prompts", {})
+
     llm = model_config["llm"]
+    # 超参直接从 model_config（已由 cli 从 YAML 填充）读取
     batch_size = int(model_config.get("batch_size", 64))
     temperature = float(model_config.get("temperature", 0.0))
     max_tokens = int(model_config.get("max_tokens", 2048))
-    stop_tokens = extra_args.get("stop_tokens") or ["<|im_end|>", "<|endoftext|>"]
+    stop_tokens = inf_cfg.get("stop_tokens", ["<|im_end|>", "<|endoftext|>"])
     question_field = extra_args.get("question_field", "question")
 
     if mode == "interleaved_cot":
@@ -202,7 +208,13 @@ def vllm_engine(
             "vLLM 引擎不支持 interleaved_cot 模式。"
             "该模式仅 Bagel 引擎支持，请改用 --engine bagel。"
         )
-    system_prompt = THINKING_SYSTEM_PROMPT if mode == "text_cot" else RAW_QA_SYSTEM_PROMPT
+
+    # system prompt 从 YAML 读，保留硬编码 fallback
+    if mode == "text_cot":
+        system_prompt = prompts_cfg.get("text_cot", THINKING_SYSTEM_PROMPT)
+    else:
+        system_prompt = prompts_cfg.get("qa", RAW_QA_SYSTEM_PROMPT)
+
     tokenizer = llm.get_tokenizer()
 
     ensure_dir(os.path.dirname(output_jsonl))
@@ -323,10 +335,17 @@ def bagel_engine(
 ) -> None:
     """基于 Bagel (`infer.py`) 的推理引擎实现。
 
-    当前实现侧重于提供统一入口，具体超参映射通过 model_config/extra_args 传入。
+    所有推理超参从 model_config["_model_cfg"]（YAML 配置）中读取，
+    不再通过 bagel_keys 列表遍历式透传。
     """
     if extra_args is None:
         extra_args = {}
+
+    cfg = model_config.get("_model_cfg", {})
+    model_sect = cfg.get("model", {})
+    inf_cfg = cfg.get("inference", {})
+    modes_cfg = cfg.get("modes", {})
+    dp_cfg = cfg.get("data_parallel", {})
 
     image_base_dir = image_root or "."
 
@@ -335,7 +354,36 @@ def bagel_engine(
         "input_file": input_jsonl,
         "output_file": output_jsonl,
         "image_base_dir": image_base_dir,
+        "mode": mode,
+        # 从 YAML 配置读取所有超参
+        "checkpoint_file": model_sect.get("checkpoint_file", "model_bf16.safetensors"),
+        "max_mem_per_gpu": model_sect.get("max_mem_per_gpu", "80GiB"),
+        "seed": inf_cfg.get("seed", 42),
+        "do_sample": inf_cfg.get("do_sample", True),
+        "text_temperature": inf_cfg.get("text_temperature", 0.3),
+        "cfg_text_scale": inf_cfg.get("cfg_text_scale", 4.0),
+        "cfg_img_scale": inf_cfg.get("cfg_img_scale", 2.0),
+        "num_timesteps": inf_cfg.get("num_timesteps", 50),
+        "timestep_shift": inf_cfg.get("timestep_shift", 3.0),
+        "cfg_renorm_min": inf_cfg.get("cfg_renorm_min", 0.0),
+        "cfg_renorm_type": inf_cfg.get("cfg_renorm_type", "text_channel"),
+        "max_think_token_n": inf_cfg.get("max_think_token_n", 1000),
+        # 完整 YAML 配置透传给 infer.py
+        "model_yaml_config": cfg,
     }
+
+    # 模式专属参数
+    mode_cfg = modes_cfg.get(mode, {})
+    if "max_cot_iterations" in mode_cfg:
+        kwargs["max_cot_iterations"] = mode_cfg["max_cot_iterations"]
+    if mode_cfg.get("save_cot_artifacts", False):
+        kwargs["save_cot_artifacts"] = True
+
+    # extra_args 中的 save_cot_artifacts / output_dir 优先
+    if extra_args.get("save_cot_artifacts"):
+        kwargs["save_cot_artifacts"] = True
+    if "output_dir" in extra_args:
+        kwargs["output_dir"] = extra_args["output_dir"]
 
     # 断点续跑：resume_from 由 CLI 根据已有输出行数计算后传入
     resume_from = int(
@@ -346,33 +394,6 @@ def bagel_engine(
         or 0
     )
 
-    # 允许通过 model_config 或 extra_args 覆盖 Bagel 推理相关超参
-    bagel_keys = [
-        "num_gpus",
-        "checkpoint_file",
-        "max_mem_per_gpu",
-        "seed",
-        "mode",
-        "max_cot_iterations",
-        "do_sample",
-        "text_temperature",
-        "cfg_text_scale",
-        "cfg_img_scale",
-        "num_timesteps",
-        "timestep_shift",
-        "cfg_renorm_min",
-        "cfg_renorm_type",
-        "output_dir",
-        "verbose",
-        "save_cot_artifacts",
-    ]
-
-    for key in bagel_keys:
-        if key in model_config:
-            kwargs[key] = model_config[key]
-        elif key in extra_args:
-            kwargs[key] = extra_args[key]
-
     # 将 benchmark / 坐标格式信息透传给 Bagel 推理脚本，便于在其中拼接
     # CrossPoint 专用的坐标输出指令。
     benchmark = extra_args.get("benchmark")
@@ -381,15 +402,13 @@ def bagel_engine(
     coord_format = extra_args.get("coord_format") or extra_args.get("coordinate_format")
     if coord_format:
         kwargs["coord_format"] = coord_format
-            
-    # 直接透传 mode 给 infer.py（infer.py 本身使用 qa/text_cot/interleaved_cot）
-    if mode in ("qa", "text_cot", "interleaved_cot"):
-        kwargs["mode"] = mode
-    else:
+
+    # mode 校验
+    if mode not in ("qa", "text_cot", "interleaved_cot"):
         raise ValueError(f"Unsupported mode: {mode}")
 
     # 数据并行：num_workers>1 时按 JSONL 分片，多进程并发推理
-    num_workers = int(extra_args.get("num_workers", model_config.get("num_workers", 1)))
+    num_workers = int(dp_cfg.get("num_workers", model_config.get("num_workers", 1)))
 
     # 当前仅在单 worker 模式下支持基于 JSONL 行数的断点续跑。
     # 若用户同时指定了 resume_from>0 且 num_workers>1，则回退到单 worker，
