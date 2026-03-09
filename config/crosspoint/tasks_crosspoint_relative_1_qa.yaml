@@ -1,0 +1,14 @@
+defaults:
+  mode: qa
+  benchmark: crosspoint
+  image_root: /root/lxy/Spatial-Consistency-Bench/CrossPoint/data/image
+
+tasks:
+  - name: crosspoint_relative_1_qa
+    benchmark: crosspoint
+    # CrossPoint 适配器读取 input_path / input_paths
+    input_path: /root/lxy/Spatial-Consistency-Bench/CrossPoint/data/CrossPoint-Bench.jsonl
+    eval_type: coordinate_and_choice
+    question_field: question
+    gt_field: gt_answer
+    coord_format: relative_1

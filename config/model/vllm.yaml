@@ -1,0 +1,41 @@
+# ============================================================
+# vLLM 引擎配置
+# ============================================================
+
+# --- vllm.LLM() 构造参数 ---
+model_init:
+  max_model_len: 65536
+  dtype: "bfloat16"
+  gpu_memory_utilization: 0.9
+  mm_processor_cache_gb: 0
+  enforce_eager: true
+  trust_remote_code: true
+  tensor_parallel_size: 1
+
+# --- 推理超参 ---
+inference:
+  batch_size: 64
+  temperature: 0.0
+  max_tokens: 2048
+  stop_tokens:
+    - "<|im_end|>"
+    - "<|endoftext|>"
+
+# --- System Prompts ---
+system_prompts:
+  qa: |
+    You are an AI assistant specializing in spatial analysis from images.
+
+    [Task]
+    Analyze the spatial arrangement of objects in the scene from the provided images.
+
+    [Output Instruction]
+    Return only ONE answer in the format '<answer>...</answer>'.
+  text_cot: |
+    You are an AI assistant specializing in spatial analysis from images.
+
+    [Task]
+    Your primary task is to analyze the spatial arrangement of objects in a scene by examining provided images from different viewpoints.
+
+    [Output Instruction]
+    Provide step-by-step reasoning in <think></think> tags, then the final answer in <answer></answer>.
