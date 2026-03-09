@@ -1,0 +1,73 @@
+# ============================================================
+# Bagel 引擎配置
+# ============================================================
+# 所有 Bagel 推理相关参数集中在此，修改参数只需编辑本文件。
+
+# --- 模型加载 ---
+model:
+  checkpoint_file: "model_bf16.safetensors"
+  max_mem_per_gpu: "80GiB"
+
+# --- 模型架构（与 checkpoint 绑定，换模型权重时才需改） ---
+architecture:
+  llm:
+    qk_norm: true
+    tie_word_embeddings: false
+    layer_module: "Qwen2MoTDecoderLayer"
+  vit:
+    rope: false
+    vit_max_num_patch_per_side: 70
+  connector:
+    act: "gelu_pytorch_tanh"
+  latent:
+    patch_size: 2
+    max_size: 64
+  vae_transform: [1024, 512, 16]   # [max_size, min_size, patch_size]
+  vit_transform: [980, 512, 14]
+  visual_gen: true
+  visual_und: true
+  same_device_modules:
+    - "language_model.model.embed_tokens"
+    - "time_embedder"
+    - "latent_pos_embed"
+    - "vae2llm"
+    - "llm2vae"
+    - "connector"
+    - "vit_pos_embed"
+
+# --- 推理超参 ---
+inference:
+  do_sample: false    # 注意这里，text_temperature=0 时 do_sample=false，否则会除0
+  text_temperature: 0
+  cfg_text_scale: 4.0
+  cfg_img_scale: 2.0
+  cfg_interval: [0.0, 1.0]
+  num_timesteps: 50
+  timestep_shift: 3.0
+  cfg_renorm_min: 0.0
+  cfg_renorm_type: "text_channel"
+  max_think_token_n: 2048
+  seed: 42
+
+# --- 模式专属 ---
+modes:
+  interleaved_cot:
+    max_cot_iterations: 10
+
+# --- System Prompts（按 mode 键索引） ---
+system_prompts:
+  qa: >-
+    You are a visual question answering assistant.
+    Answer the question directly in the format '<answer>Final Answer: <answer here></answer>'.
+  text_cot: >-
+    You are an AI reasoning assistant capable of step-by-step text chain of thought.
+    Wrap your reasoning with <think></think> tokens.
+    Provide your final answer in the format '<answer>Final Answer: <answer here></answer>'.
+  interleaved_cot: >-
+    You are an AI reasoning assistant capable of step-by-step interleaved text and visual chain of thought.
+    Wrap your reasoning with <think></think> tokens.
+    Provide your final answer in the format '<answer>Final Answer: <answer here></answer>'.
+
+# --- 数据并行 ---
+data_parallel:
+  num_workers: 1

@@ -3,13 +3,13 @@ defaults:
   benchmark: mindcube
   # 推荐：通过 --data-root 控制真实数据根目录，
   # 这里使用相对路径示意 MindCube 仓库下的数据位置
-  image_root: /root/lxy/Spatial-Consistency-Bench/MindCube/data
+  image_root: /root/ybq/Spatial-Consistency-Bench/MindCube/data
 
 tasks:
   - name: mindcube_tinybench_text_cot
     benchmark: mindcube
     # MindCube 适配器读取 input_path / input_paths
-    input_path: /root/lxy/Spatial-Consistency-Bench/MindCube/data/prompts/general/MindCube_tinybench_ff_rsn.jsonl
+    input_path: /root/ybq/Spatial-Consistency-Bench/MindCube/data/prompts/general/MindCube_tinybench_ff_rsn.jsonl
     # 如果有多份切分数据，也可以写成：
     # input_paths:
     #   - MindCube/data/jsonl/rotation_test_part1.jsonl

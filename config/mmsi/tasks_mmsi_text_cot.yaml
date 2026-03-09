@@ -1,13 +1,13 @@
 defaults:
   mode: text_cot
   benchmark: mmsi_bench
-  image_root: /root/lxy/Spatial-Consistency-Bench/MMSI-Bench/data/images
+  image_root: /root/ybq/Spatial-Consistency-Bench/MMSI-Bench/data/images
 
 tasks:
   - name: mmsi_text_cot
     benchmark: mmsi_bench
     # MMSI 适配器同样读取 input_path / input_paths
-    input_path: /root/lxy/Spatial-Consistency-Bench/MMSI-Bench/data/MMSI-Bench.jsonl
+    input_path: /root/ybq/Spatial-Consistency-Bench/MMSI-Bench/data/MMSI-Bench.jsonl
     # 或者使用 input_paths: [ ... ] 的形式
     eval_type: choice
     question_field: question
