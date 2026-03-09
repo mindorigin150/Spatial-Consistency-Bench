@@ -3,8 +3,9 @@
 Unified plotting entry-point.
 
 Usage:
-    python scripts/plot.py                  # plots all run modes found
-    python scripts/plot.py --mode qa        # only plot results with run-mode "qa"
+    python scripts/plot.py                                # plots all run modes found (legacy)
+    python scripts/plot.py --mode qa                      # only plot results with run-mode "qa"
+    python scripts/plot.py --config configs/plot/my.yaml  # use config-based loading (with error bars)
 
 All models, benchmarks and sub-categories are auto-discovered from the JSON
 files under data/results/.  Adding a new model = drop its JSONs into a new
@@ -27,6 +28,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from plot_utils import (
     load_all_results,
+    load_results_from_config,
     auto_discover_models,
     auto_discover_benchmarks,
     build_color_map,
@@ -123,25 +125,67 @@ _EXTRACTION_RATE_EXTRACTORS = {
 
 
 # ══════════════════════════════════════════════════════════════
+#  Error bar helpers
+# ══════════════════════════════════════════════════════════════
+
+def _build_overall_yerr(mode_results, models, benchmarks, errorbars_mode):
+    """Build a yerr matrix (n_models, n_benchmarks) from errorbars dict.
+
+    errorbars_mode: { label: { benchmark: std_value } }
+    Returns ndarray or None if no error bar data exists.
+    """
+    if not errorbars_mode:
+        return None
+    has_any = False
+    yerr = np.zeros((len(models), len(benchmarks)))
+    for i, model in enumerate(models):
+        for j, bench in enumerate(benchmarks):
+            std = errorbars_mode.get(model, {}).get(bench, 0.0)
+            yerr[i, j] = std * 100  # convert from ratio to percentage
+            if std > 0:
+                has_any = True
+    return yerr if has_any else None
+
+
+def _get_overall_score(data):
+    """Extract overall avg_score from data, handling both legacy and aggregated formats.
+
+    Legacy format:     data['overall']['avg_score']
+    Aggregated format: data['overall']['avg_score_mean']
+    """
+    overall = data.get('overall', {})
+    if 'avg_score_mean' in overall:
+        return overall['avg_score_mean']
+    return overall.get('avg_score', 0.0)
+
+
+# ══════════════════════════════════════════════════════════════
 #  Plot functions
 # ══════════════════════════════════════════════════════════════
 
-def plot_overall_comparison(mode_results, models, benchmarks, cmap, suffix):
+def plot_overall_comparison(mode_results, models, benchmarks, cmap, suffix,
+                            *, errorbars_mode=None, use_labels_as_display=False):
     """Fig 1: all benchmarks × all models overall accuracy."""
     scores = np.zeros((len(models), len(benchmarks)))
     for i, model in enumerate(models):
         for j, bench in enumerate(benchmarks):
             try:
-                scores[i, j] = mode_results[model][bench]['overall']['avg_score'] * 100
+                scores[i, j] = _get_overall_score(mode_results[model][bench]) * 100
             except KeyError:
                 scores[i, j] = 0.0
 
     group_labels = [get_benchmark_display(b) for b in benchmarks]
-    model_labels = [get_model_display(m) for m in models]
+    if use_labels_as_display:
+        model_labels = list(models)
+    else:
+        model_labels = [get_model_display(m) for m in models]
     colors = [cmap[m] for m in models]
+
+    yerr = _build_overall_yerr(mode_results, models, benchmarks, errorbars_mode)
 
     fig, ax = grouped_bar_chart(
         scores, group_labels, model_labels, colors,
+        yerr=yerr,
         ylabel='Overall Accuracy (%)',
         title='Model Performance Comparison Across Benchmarks',
     )
@@ -149,7 +193,8 @@ def plot_overall_comparison(mode_results, models, benchmarks, cmap, suffix):
     plt.close(fig)
 
 
-def plot_crosspoint_breakdown(mode_results, models, cmap, suffix):
+def plot_crosspoint_breakdown(mode_results, models, cmap, suffix,
+                              *, use_labels_as_display=False):
     """Fig 2: CrossPoint per-category accuracy."""
     # Discover categories from the first model that has crosspoint data
     all_cats = _collect_common_keys(mode_results, models, 'crosspoint',
@@ -161,9 +206,14 @@ def plot_crosspoint_breakdown(mode_results, models, cmap, suffix):
     # Use short multiline labels
     labels = [c.replace(' ', '\n').replace('-', '\n') for c in all_cats]
 
+    if use_labels_as_display:
+        model_labels = list(models)
+    else:
+        model_labels = [get_model_display(m) for m in models]
+
     fig, ax = grouped_bar_chart(
         scores, labels,
-        [get_model_display(m) for m in models],
+        model_labels,
         [cmap[m] for m in models],
         ylabel='Accuracy (%)',
         title='CrossPoint: Per-Category Accuracy Breakdown',
@@ -172,7 +222,8 @@ def plot_crosspoint_breakdown(mode_results, models, cmap, suffix):
     plt.close(fig)
 
 
-def plot_crosspoint_extraction(mode_results, models, cmap, suffix):
+def plot_crosspoint_extraction(mode_results, models, cmap, suffix,
+                               *, use_labels_as_display=False):
     """Fig 3: CrossPoint extraction rate (horizontal bar chart)."""
     all_cats = _collect_common_keys(mode_results, models, 'crosspoint',
                                      _extract_crosspoint_extraction)
@@ -181,9 +232,14 @@ def plot_crosspoint_extraction(mode_results, models, cmap, suffix):
     scores = _build_score_matrix(mode_results, models, 'crosspoint',
                                   _extract_crosspoint_extraction, all_cats)
 
+    if use_labels_as_display:
+        model_labels = list(models)
+    else:
+        model_labels = [get_model_display(m) for m in models]
+
     fig, ax = grouped_bar_chart(
         scores, all_cats,
-        [get_model_display(m) for m in models],
+        model_labels,
         [cmap[m] for m in models],
         ylabel='Extraction Rate (%)',
         title='CrossPoint: Response Extraction Rate by Category',
@@ -194,7 +250,8 @@ def plot_crosspoint_extraction(mode_results, models, cmap, suffix):
     plt.close(fig)
 
 
-def plot_mindcube_breakdown(mode_results, models, cmap, suffix):
+def plot_mindcube_breakdown(mode_results, models, cmap, suffix,
+                            *, use_labels_as_display=False):
     """Fig 4: MindCube per-setting accuracy."""
     all_cats = _collect_common_keys(mode_results, models, 'mindcube',
                                      _extract_mindcube_subcategories)
@@ -203,9 +260,14 @@ def plot_mindcube_breakdown(mode_results, models, cmap, suffix):
     scores = _build_score_matrix(mode_results, models, 'mindcube',
                                   _extract_mindcube_subcategories, all_cats)
 
+    if use_labels_as_display:
+        model_labels = list(models)
+    else:
+        model_labels = [get_model_display(m) for m in models]
+
     fig, ax = grouped_bar_chart(
         scores, all_cats,
-        [get_model_display(m) for m in models],
+        model_labels,
         [cmap[m] for m in models],
         ylabel='Accuracy (%)',
         title='MindCube: Per-Setting Accuracy Breakdown',
@@ -214,7 +276,8 @@ def plot_mindcube_breakdown(mode_results, models, cmap, suffix):
     plt.close(fig)
 
 
-def plot_mmsi_breakdown(mode_results, models, cmap, suffix):
+def plot_mmsi_breakdown(mode_results, models, cmap, suffix,
+                        *, use_labels_as_display=False):
     """Fig 5: MMSI-Bench per-category accuracy (only if >1 non-default category)."""
     all_cats = _collect_common_keys(mode_results, models, 'mmsi_bench',
                                      _extract_mmsi_subcategories)
@@ -223,9 +286,14 @@ def plot_mmsi_breakdown(mode_results, models, cmap, suffix):
     scores = _build_score_matrix(mode_results, models, 'mmsi_bench',
                                   _extract_mmsi_subcategories, all_cats)
 
+    if use_labels_as_display:
+        model_labels = list(models)
+    else:
+        model_labels = [get_model_display(m) for m in models]
+
     fig, ax = grouped_bar_chart(
         scores, all_cats,
-        [get_model_display(m) for m in models],
+        model_labels,
         [cmap[m] for m in models],
         ylabel='Accuracy (%)',
         title='MMSI-Bench: Per-Category Accuracy Breakdown',
@@ -234,7 +302,8 @@ def plot_mmsi_breakdown(mode_results, models, cmap, suffix):
     plt.close(fig)
 
 
-def plot_radar_chart(mode_results, models, benchmarks, cmap, suffix):
+def plot_radar_chart(mode_results, models, benchmarks, cmap, suffix,
+                     *, use_labels_as_display=False):
     """Fig 6: Radar (spider) chart — overall + sub-indicators."""
     dims = []       # (label, extractor_func_or_None, bench, cat_key_or_None)
     dim_labels = []
@@ -276,7 +345,7 @@ def plot_radar_chart(mode_results, models, benchmarks, cmap, suffix):
             if bench in mode_results.get(model, {}):
                 bdata = mode_results[model][bench]
                 if kind == 'overall':
-                    val = bdata['overall']['avg_score'] * 100
+                    val = _get_overall_score(bdata) * 100
                 else:
                     extractor = BENCHMARK_BREAKDOWN_EXTRACTORS[bench]
                     cats = extractor(bdata)
@@ -284,10 +353,11 @@ def plot_radar_chart(mode_results, models, benchmarks, cmap, suffix):
             values.append(val)
 
         values_closed = values + values[:1]
+        display_name = model if use_labels_as_display else get_model_display(model)
         ax.plot(
             angles, values_closed,
             'o-', linewidth=2, markersize=6,
-            label=get_model_display(model),
+            label=display_name,
             color=cmap[model],
         )
         ax.fill(angles, values_closed, alpha=0.1, color=cmap[model])
@@ -302,7 +372,7 @@ def plot_radar_chart(mode_results, models, benchmarks, cmap, suffix):
             if bench in mode_results.get(model, {}):
                 bdata = mode_results[model][bench]
                 if kind == 'overall':
-                    all_vals.append(bdata['overall']['avg_score'] * 100)
+                    all_vals.append(_get_overall_score(bdata) * 100)
                 else:
                     cats = BENCHMARK_BREAKDOWN_EXTRACTORS[bench](bdata)
                     all_vals.append(cats.get(cat_key, 0.0))
@@ -359,7 +429,8 @@ def _build_score_matrix(mode_results, models, benchmark, extractor, keys):
 #  Main
 # ══════════════════════════════════════════════════════════════
 
-def generate_plots_for_mode(mode_results, run_mode, suffix=''):
+def generate_plots_for_mode(mode_results, run_mode, suffix='',
+                            *, errorbars_mode=None, use_labels_as_display=False):
     """Generate all applicable plots for one run-mode slice."""
     models = auto_discover_models(mode_results)
     benchmarks = auto_discover_benchmarks(mode_results)
@@ -368,74 +439,116 @@ def generate_plots_for_mode(mode_results, run_mode, suffix=''):
     print(f'\n  Models    : {models}')
     print(f'  Benchmarks: {benchmarks}')
 
+    common_kw = dict(use_labels_as_display=use_labels_as_display)
+
     # Fig 1: Overall comparison (always)
     print('\n  [1/6] Overall comparison')
-    plot_overall_comparison(mode_results, models, benchmarks, cmap, suffix)
+    plot_overall_comparison(mode_results, models, benchmarks, cmap, suffix,
+                            errorbars_mode=errorbars_mode, **common_kw)
 
     # Fig 2: CrossPoint breakdown
     if any('crosspoint' in mode_results.get(m, {}) for m in models):
         print('  [2/6] CrossPoint breakdown')
-        plot_crosspoint_breakdown(mode_results, models, cmap, suffix)
+        plot_crosspoint_breakdown(mode_results, models, cmap, suffix, **common_kw)
     else:
         print('  [2/6] CrossPoint breakdown — SKIPPED (no data)')
 
     # Fig 3: CrossPoint extraction rate
     if any('crosspoint' in mode_results.get(m, {}) for m in models):
         print('  [3/6] CrossPoint extraction rate')
-        plot_crosspoint_extraction(mode_results, models, cmap, suffix)
+        plot_crosspoint_extraction(mode_results, models, cmap, suffix, **common_kw)
     else:
         print('  [3/6] CrossPoint extraction rate — SKIPPED (no data)')
 
     # Fig 4: MindCube breakdown
     if any('mindcube' in mode_results.get(m, {}) for m in models):
         print('  [4/6] MindCube breakdown')
-        plot_mindcube_breakdown(mode_results, models, cmap, suffix)
+        plot_mindcube_breakdown(mode_results, models, cmap, suffix, **common_kw)
     else:
         print('  [4/6] MindCube breakdown — SKIPPED (no data)')
 
     # Fig 5: MMSI breakdown
     if any('mmsi_bench' in mode_results.get(m, {}) for m in models):
         print('  [5/6] MMSI-Bench breakdown')
-        plot_mmsi_breakdown(mode_results, models, cmap, suffix)
+        plot_mmsi_breakdown(mode_results, models, cmap, suffix, **common_kw)
     else:
         print('  [5/6] MMSI-Bench breakdown — SKIPPED (no data)')
 
     # Fig 6: Radar chart
     print('  [6/6] Radar chart')
-    plot_radar_chart(mode_results, models, benchmarks, cmap, suffix)
+    plot_radar_chart(mode_results, models, benchmarks, cmap, suffix, **common_kw)
 
 
 def main():
     parser = argparse.ArgumentParser(description='Generate all benchmark plots.')
     parser.add_argument('--mode', type=str, default=None,
                         help='Only plot a specific run mode (e.g. qa, text_cot).')
+    parser.add_argument('--config', type=str, default=None,
+                        help='Plot config YAML (see configs/plot/ for examples).')
     args = parser.parse_args()
 
     setup_style()
-    all_results = load_all_results()     # { run_mode: { model: { bench: data } } }
 
-    if not all_results:
-        print('No result files found under data/results/. Nothing to plot.')
-        return
+    # ── Config-based loading (new) ──
+    if args.config:
+        plot_cfg, all_results, all_errorbars = load_results_from_config(args.config)
 
-    modes = sorted(all_results.keys())
-    if args.mode:
-        if args.mode not in all_results:
-            print(f'Run mode "{args.mode}" not found.  Available: {modes}')
+        if not all_results:
+            print(f'No result files found from config: {args.config}. Nothing to plot.')
             return
-        modes = [args.mode]
 
-    print('=' * 60)
-    print('  Generating benchmark visualisations')
-    print('=' * 60)
+        modes = sorted(all_results.keys())
+        if args.mode:
+            if args.mode not in all_results:
+                print(f'Run mode "{args.mode}" not found.  Available: {modes}')
+                return
+            modes = [args.mode]
 
-    for run_mode in modes:
-        # Always include run_mode in filename to avoid overwrites across modes.
-        suffix = f'_{run_mode}'
-        print(f'\n{"─" * 60}')
-        print(f'  Run mode: {get_run_mode_display(run_mode)}')
-        print(f'{"─" * 60}')
-        generate_plots_for_mode(all_results[run_mode], run_mode, suffix)
+        title_prefix = plot_cfg.get('title', '')
+        if title_prefix:
+            print(f'  Plot title prefix: {title_prefix}')
+
+        print('=' * 60)
+        print('  Generating benchmark visualisations (config mode)')
+        print('=' * 60)
+
+        for run_mode in modes:
+            suffix = f'_{run_mode}'
+            print(f'\n{"─" * 60}')
+            print(f'  Run mode: {get_run_mode_display(run_mode)}')
+            print(f'{"─" * 60}')
+            errorbars_mode = all_errorbars.get(run_mode, {})
+            generate_plots_for_mode(
+                all_results[run_mode], run_mode, suffix,
+                errorbars_mode=errorbars_mode,
+                use_labels_as_display=True,
+            )
+
+    # ── Legacy loading (backward compatible) ──
+    else:
+        all_results = load_all_results()
+
+        if not all_results:
+            print('No result files found under data/results/. Nothing to plot.')
+            return
+
+        modes = sorted(all_results.keys())
+        if args.mode:
+            if args.mode not in all_results:
+                print(f'Run mode "{args.mode}" not found.  Available: {modes}')
+                return
+            modes = [args.mode]
+
+        print('=' * 60)
+        print('  Generating benchmark visualisations')
+        print('=' * 60)
+
+        for run_mode in modes:
+            suffix = f'_{run_mode}'
+            print(f'\n{"─" * 60}')
+            print(f'  Run mode: {get_run_mode_display(run_mode)}')
+            print(f'{"─" * 60}')
+            generate_plots_for_mode(all_results[run_mode], run_mode, suffix)
 
     print(f'\n{"=" * 60}')
     print(f'  Done!  Figures saved to: {FIGURES_DIR}')

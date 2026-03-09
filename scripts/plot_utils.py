@@ -4,7 +4,8 @@ Handles auto-discovery of models/benchmarks/run-modes, styling, and
 reusable chart helpers.
 
 Data layout assumed:
-    data/results/<model_name>/<benchmark>_<run_mode>.json
+    data/results/<model_name>/<benchmark>_<run_mode>.json                  (legacy)
+    data/results/<model_name>/<experiment_id>/<benchmark>_<run_mode>.json  (new)
 
 Each JSON has:
     { "benchmark": str, "model": str, "tasks": {...}, "overall": {"avg_score": float} }
@@ -16,6 +17,7 @@ import glob
 from collections import defaultdict
 
 import numpy as np
+import yaml
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -88,7 +90,7 @@ def setup_style():
 
 
 # ──────────────────────────────────────────────────────────────
-# Data loading
+# Data loading — legacy (backward compatible)
 # ──────────────────────────────────────────────────────────────
 def _parse_run_mode(filename, benchmark):
     """
@@ -125,6 +127,110 @@ def load_all_results():
         run_mode = _parse_run_mode(filename, benchmark)
         results[run_mode][model][benchmark] = data
     return dict(results)
+
+
+# ──────────────────────────────────────────────────────────────
+# Data loading — config-based (new)
+# ──────────────────────────────────────────────────────────────
+def _resolve_experiment_dir(model_dir, experiment_value):
+    """Resolve an experiment directory from the config value.
+
+    - "latest": pick the most recent subdirectory by name sort
+    - "legacy": return model_dir itself (old flat structure)
+    - any other string: use as literal subdirectory name
+    """
+    if experiment_value == 'legacy':
+        return model_dir, True  # (path, is_legacy)
+    if experiment_value == 'latest':
+        if not os.path.isdir(model_dir):
+            return None, False
+        subdirs = sorted([
+            d for d in os.listdir(model_dir)
+            if os.path.isdir(os.path.join(model_dir, d))
+            and not d.startswith('_')
+        ])
+        if not subdirs:
+            return None, False
+        return os.path.join(model_dir, subdirs[-1]), False
+    # Literal experiment ID
+    return os.path.join(model_dir, experiment_value), False
+
+
+def _load_jsons_from_dir(directory, mode_filter=None):
+    """Load all result JSONs from a directory, returning list of (data, run_mode).
+
+    Skips files starting with '_' (meta files).
+    """
+    results = []
+    if not os.path.isdir(directory):
+        return results
+    for fname in os.listdir(directory):
+        if not fname.endswith('.json') or fname.startswith('_'):
+            continue
+        fpath = os.path.join(directory, fname)
+        if not os.path.isfile(fpath):
+            continue
+        with open(fpath) as f:
+            data = json.load(f)
+        benchmark = data.get('benchmark', '')
+        run_mode = _parse_run_mode(fname, benchmark)
+        if mode_filter and run_mode != mode_filter:
+            continue
+        results.append((data, run_mode))
+    return results
+
+
+def load_results_from_config(config_path):
+    """
+    Load experiment results from a plot config YAML file.
+
+    Args:
+        config_path: Path to a YAML config (see configs/plot/example.yaml).
+
+    Returns:
+        plot_cfg: dict with global config (title, mode, etc.)
+        results: { run_mode: { label: { benchmark: data_dict } } }
+        errorbars: { run_mode: { label: { benchmark: float_std } } }
+    """
+    with open(config_path, 'r', encoding='utf-8') as f:
+        cfg = yaml.safe_load(f) or {}
+
+    mode_filter = cfg.get('mode', None)
+    experiments = cfg.get('experiments', [])
+
+    results = defaultdict(lambda: defaultdict(dict))
+    errorbars = defaultdict(lambda: defaultdict(dict))
+
+    for entry in experiments:
+        model = entry['model']
+        experiment = entry.get('experiment', 'latest')
+        label = entry['label']
+
+        model_dir = os.path.join(RESULTS_DIR, model)
+        exp_dir, is_legacy = _resolve_experiment_dir(model_dir, experiment)
+
+        if exp_dir is None or not os.path.isdir(exp_dir):
+            print(f'  [WARN] Experiment directory not found: {model}/{experiment}')
+            continue
+
+        loaded = _load_jsons_from_dir(exp_dir, mode_filter=mode_filter)
+
+        for data, run_mode in loaded:
+            benchmark = data.get('benchmark', '')
+            results[run_mode][label][benchmark] = data
+
+            # Extract error bar info from multi-run aggregated results
+            num_runs = data.get('num_runs', 1)
+            overall = data.get('overall', {})
+            if num_runs > 1 and 'avg_score_std' in overall:
+                errorbars[run_mode][label][benchmark] = overall['avg_score_std']
+
+    # Convert to plain dicts
+    plot_cfg = {
+        'title': cfg.get('title', ''),
+        'mode': mode_filter,
+    }
+    return plot_cfg, dict(results), dict(errorbars)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -169,7 +275,7 @@ def savefig(fig, name):
 
 
 # ──────────────────────────────────────────────────────────────
-# Reusable grouped bar chart
+# Reusable grouped bar chart (with error bar support)
 # ──────────────────────────────────────────────────────────────
 def grouped_bar_chart(
     scores,          # np.ndarray shape (n_models, n_groups)
@@ -177,6 +283,7 @@ def grouped_bar_chart(
     model_labels,    # list[str] length n_models
     colors,          # list[str] length n_models
     *,
+    yerr=None,       # np.ndarray (n_models, n_groups) or None
     ylabel='Accuracy (%)',
     title='',
     horizontal=False,
@@ -193,6 +300,7 @@ def grouped_bar_chart(
     group_labels : x-tick labels (or y-tick labels if horizontal)
     model_labels : legend labels per model
     colors : bar colours per model
+    yerr : optional ndarray (n_models, n_groups) of std values for error bars
     horizontal : if True draw barh instead of bar
     """
     n_models, n_groups = scores.shape
@@ -212,30 +320,49 @@ def grouped_bar_chart(
         offset = (i - (n_models - 1) / 2) * bar_w
         pos = positions + offset
 
+        # Per-model error values (or None)
+        model_yerr = yerr[i] if yerr is not None else None
+
         if horizontal:
             bars = ax.barh(
                 pos, scores[i], bar_w,
+                xerr=model_yerr,
                 label=model_labels[i], color=colors[i],
                 edgecolor='white', linewidth=0.8, zorder=3,
+                capsize=3 if model_yerr is not None else 0,
             )
-            for bar in bars:
+            for j, bar in enumerate(bars):
                 w = bar.get_width()
+                err_val = model_yerr[j] if model_yerr is not None else None
+                if err_val is not None and err_val > 0:
+                    label_text = f'{w:.1f}\u00b1{err_val:.1f}%'
+                else:
+                    label_text = value_fmt.format(w)
                 ax.text(
-                    w + 0.5, bar.get_y() + bar.get_height() / 2,
-                    value_fmt.format(w),
+                    w + 0.5 + (err_val if err_val else 0),
+                    bar.get_y() + bar.get_height() / 2,
+                    label_text,
                     ha='left', va='center', fontsize=9, fontweight='bold',
                 )
         else:
             bars = ax.bar(
                 pos, scores[i], bar_w,
+                yerr=model_yerr,
                 label=model_labels[i], color=colors[i],
                 edgecolor='white', linewidth=0.8, zorder=3,
+                capsize=3 if model_yerr is not None else 0,
             )
-            for bar in bars:
+            for j, bar in enumerate(bars):
                 h = bar.get_height()
+                err_val = model_yerr[j] if model_yerr is not None else None
+                if err_val is not None and err_val > 0:
+                    label_text = f'{h:.1f}\u00b1{err_val:.1f}%'
+                else:
+                    label_text = value_fmt.format(h)
                 ax.text(
-                    bar.get_x() + bar.get_width() / 2, h + 0.5,
-                    value_fmt.format(h),
+                    bar.get_x() + bar.get_width() / 2,
+                    h + 0.5 + (err_val if err_val else 0),
+                    label_text,
                     ha='center', va='bottom', fontsize=9, fontweight='bold',
                 )
 

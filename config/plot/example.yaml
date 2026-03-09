@@ -1,0 +1,63 @@
+# ──────────────────────────────────────────────────────────────
+# Plot 配置文件示例
+# ──────────────────────────────────────────────────────────────
+#
+# 用法:
+#   python scripts/plot.py --config config/plot/example.yaml
+#
+# 该文件用于精确指定要在图表中对比的实验组合，
+# 替代默认的自动扫描行为，支持 error bar 展示多 run 方差。
+#
+# ──────────────────────────────────────────────────────────────
+
+# （可选）全局图标题前缀
+title: "Baseline vs Finetuned"
+
+# （可选）筛选 run_mode，例如只画 qa 模式的结果
+#   如果不指定，则画所有找到的 mode
+mode: qa
+
+# 实验列表（每个 entry 对应一条图例）
+experiments:
+  # ── 精确指定实验 ID ──
+  # experiment 字段对应 data/results/{model}/{experiment_id}/ 下的目录名
+  - model: BAGEL-7B-MoT
+    experiment: "20260309_143052"    # 精确实验 ID（= 目录名）
+    label: "Baseline"               # 图例中的显示名（必填）
+
+  # ── 同一模型的另一个实验 ──
+  - model: BAGEL-7B-MoT
+    experiment: "20260310_091500"
+    label: "Finetuned v1"
+
+  # ── 使用 latest 自动选最新实验 ──
+  # 按目录名排序，取最后一个子目录
+  # - model: sensenova
+  #   experiment: latest
+  #   label: "SenseNova (latest)"
+
+  # ── 使用 legacy 兼容旧目录结构 ──
+  # 旧结构：data/results/{model}/*.json（无 experiment 层）
+  # - model: BAGEL-7B-MoT-native
+  #   experiment: legacy
+  #   label: "Native Inferencer"
+
+# ──────────────────────────────────────────────────────────────
+# 字段说明
+# ──────────────────────────────────────────────────────────────
+#
+# experiments[].model:
+#   模型目录名，对应 data/results/{model}/
+#
+# experiments[].experiment:
+#   实验标识，可以是：
+#     - 具体的 experiment_id 字符串（如 "20260309_143052" 或 "baseline_v1"）
+#     - "latest"：自动选该模型下按名称排序最新的实验子目录
+#     - "legacy"：兼容旧的扁平目录结构（data/results/{model}/*.json）
+#
+# experiments[].label:
+#   图例中显示的名称（必填），用于区分不同的实验条目
+#
+# 当结果 JSON 中包含 num_runs > 1 的聚合数据时，
+# 图表会自动展示 error bar（标准差）。
+# ──────────────────────────────────────────────────────────────

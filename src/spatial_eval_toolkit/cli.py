@@ -13,7 +13,11 @@
 import argparse
 import json
 import os
+import shutil
+from datetime import datetime
 from typing import Any, Dict, List, Tuple
+
+import numpy as np
 
 try:  # 可选依赖：仅在使用 vLLM 引擎时才需要
     from vllm import LLM  # type: ignore[import]
@@ -137,7 +141,196 @@ def _build_model_config(args: argparse.Namespace, model_cfg: Dict[str, Any]) -> 
     raise ValueError(f"Unknown engine: {args.engine!r}")
 
 
-def main() -> None:
+def _save_experiment_meta(
+    exp_outputs_root: str,
+    experiment_id: str,
+    args: argparse.Namespace,
+    model_name: str,
+    global_mode: str,
+    num_runs: int,
+    model_cfg: Dict[str, Any],
+) -> None:
+    """保存配置快照与实验元信息到实验根目录。"""
+    ensure_dir(exp_outputs_root)
+
+    # 保存 config 快照
+    if args.model_config:
+        src_config = args.model_config
+    else:
+        default_config = os.path.join("config", "model", f"{args.engine}.yaml")
+        src_config = default_config if os.path.exists(default_config) else None
+
+    if src_config and os.path.exists(src_config):
+        shutil.copy2(src_config, os.path.join(exp_outputs_root, "_config.yaml"))
+
+    # 保存元信息
+    meta = {
+        "experiment_id": experiment_id,
+        "model": args.model,
+        "model_name": model_name,
+        "engine": args.engine,
+        "mode": global_mode,
+        "num_runs": num_runs,
+        "timestamp": datetime.now().isoformat(),
+        "args": {k: v for k, v in vars(args).items() if _is_json_serializable(v)},
+    }
+    meta_path = os.path.join(exp_outputs_root, "_meta.json")
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+
+
+def _is_json_serializable(v: Any) -> bool:
+    """检查一个值是否可以 JSON 序列化。"""
+    try:
+        json.dumps(v)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _warn_temperature(args: argparse.Namespace, model_cfg: Dict[str, Any], num_runs: int) -> None:
+    """当 num_runs > 1 但采样温度为 0 时打印警告。"""
+    if num_runs <= 1:
+        return
+    if args.engine == "vllm":
+        inf_cfg = model_cfg.get("inference", {})
+        if float(inf_cfg.get("temperature", 0.0)) == 0.0:
+            print(
+                "[Warning] num_runs>1 but temperature=0.0 — "
+                "all runs may produce identical results."
+            )
+    elif args.engine == "bagel":
+        inf_cfg = model_cfg.get("inference", {})
+        if not inf_cfg.get("do_sample", True) or float(inf_cfg.get("text_temperature", 0.3)) == 0.0:
+            print(
+                "[Warning] num_runs>1 but do_sample=False/temperature=0 — "
+                "all runs may produce identical results."
+            )
+
+
+def _aggregate_summaries(
+    all_run_summaries: List[Dict[str, Dict[str, Any]]],
+    results_dir: str,
+    model_name: str,
+    global_mode: str,
+) -> None:
+    """多 run 聚合：对每个 benchmark 的每个 task 计算 mean/std/min/max。
+
+    写到 results_dir/{benchmark}_{mode}.json（实验根目录，不在 run_* 子目录下）。
+    """
+    # 收集所有 benchmark 名称
+    all_benchmarks: Dict[str, None] = {}
+    for summaries in all_run_summaries:
+        for bname in summaries:
+            all_benchmarks[bname] = None
+
+    num_runs = len(all_run_summaries)
+
+    for benchmark in all_benchmarks:
+        agg: Dict[str, Any] = {
+            "benchmark": benchmark,
+            "model": model_name,
+            "num_runs": num_runs,
+            "tasks": {},
+        }
+
+        # 收集所有 task 名称
+        all_tasks: Dict[str, None] = {}
+        for summaries in all_run_summaries:
+            if benchmark in summaries:
+                for tname in summaries[benchmark].get("tasks", {}):
+                    all_tasks[tname] = None
+
+        all_avg_scores: List[float] = []
+
+        for task_name in all_tasks:
+            scores: List[float] = []
+            first_metrics = None
+            primary_metric = None
+
+            for summaries in all_run_summaries:
+                bdata = summaries.get(benchmark, {})
+                tdata = bdata.get("tasks", {}).get(task_name, {})
+                score = tdata.get("score")
+                if isinstance(score, (int, float)):
+                    scores.append(float(score))
+                if first_metrics is None and "metrics" in tdata:
+                    first_metrics = tdata["metrics"]
+                if primary_metric is None and "primary_metric" in tdata:
+                    primary_metric = tdata["primary_metric"]
+
+            if scores:
+                arr = np.array(scores)
+                task_agg = {
+                    "score_mean": float(np.mean(arr)),
+                    "score_std": float(np.std(arr)),
+                    "score_min": float(np.min(arr)),
+                    "score_max": float(np.max(arr)),
+                    "scores": scores,
+                }
+                all_avg_scores.append(float(np.mean(arr)))
+            else:
+                task_agg = {
+                    "score_mean": 0.0,
+                    "score_std": 0.0,
+                    "score_min": 0.0,
+                    "score_max": 0.0,
+                    "scores": [],
+                }
+
+            if first_metrics is not None:
+                task_agg["metrics"] = first_metrics
+            if primary_metric is not None:
+                task_agg["primary_metric"] = primary_metric
+
+            agg["tasks"][task_name] = task_agg
+
+        # 计算 overall 聚合
+        if all_avg_scores:
+            # 每轮的 avg_score
+            per_run_avgs: List[float] = []
+            for summaries in all_run_summaries:
+                bdata = summaries.get(benchmark, {})
+                tasks_info = bdata.get("tasks", {})
+                run_scores = []
+                for info in tasks_info.values():
+                    s = info.get("score")
+                    if isinstance(s, (int, float)):
+                        run_scores.append(float(s))
+                if run_scores:
+                    per_run_avgs.append(sum(run_scores) / len(run_scores))
+
+            arr = np.array(per_run_avgs) if per_run_avgs else np.array([0.0])
+            agg["overall"] = {
+                "avg_score_mean": float(np.mean(arr)),
+                "avg_score_std": float(np.std(arr)),
+                "avg_scores": per_run_avgs,
+            }
+
+        # 写聚合 JSON
+        out_path = os.path.join(results_dir, f"{benchmark}.json")
+        if global_mode:
+            base, ext = os.path.splitext(out_path)
+            out_path = f"{base}_{global_mode}{ext}"
+
+        ensure_dir(os.path.dirname(out_path))
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(agg, f, indent=2, ensure_ascii=False)
+        print(f"[Aggregated] {benchmark} ({num_runs} runs) -> {out_path}")
+
+
+def _run_single_pass(
+    tasks: List[Dict[str, Any]],
+    defaults: Dict[str, Any],
+    args: argparse.Namespace,
+    model_name: str,
+    model_config: Dict[str, Any],
+    global_mode: str,
+    run_outputs: str,
+    run_results: str,
+) -> Dict[str, Dict[str, Any]]:
+    """执行单轮 prepare → infer → eval，返回 {benchmark: summary_dict}。"""
+
     def _count_lines(path: str) -> int:
         if not os.path.exists(path):
             return 0
@@ -147,6 +340,125 @@ def main() -> None:
                 count += 1
         return count
 
+    summaries: Dict[str, Dict[str, Any]] = {}
+
+    for task_cfg in tasks:
+        task_name = task_cfg["name"]
+        benchmark = task_cfg.get("benchmark")
+        mode = task_cfg.get("mode", global_mode)
+        image_root = task_cfg.get("image_root", defaults.get("image_root"))
+
+        adapter = get_adapter(benchmark)
+
+        # 1) 准备统一输入 JSONL
+        input_jsonl = os.path.join(run_outputs, benchmark, f"{task_name}_inputs.jsonl")
+        print(f"[Prepare] {benchmark}/{task_name} -> {input_jsonl}")
+        adapter.prepare_inputs(task_cfg, output_jsonl=input_jsonl)
+
+        # 2) 推理：写预测 JSONL（按 mode 区分，避免不同模式覆盖）
+        suffix = f"_{mode}"
+        if task_name.endswith(suffix):
+            pred_task_name = task_name
+        else:
+            pred_task_name = f"{task_name}{suffix}"
+        pred_jsonl = os.path.join(run_outputs, benchmark, f"{pred_task_name}.jsonl")
+
+        # 处理断点续跑 / 跳过逻辑
+        resume_from = 0
+        if not args.force and os.path.exists(pred_jsonl):
+            input_lines = _count_lines(input_jsonl)
+            output_lines = _count_lines(pred_jsonl)
+            if input_lines > 0 and output_lines >= input_lines:
+                print(
+                    f"[Skip] predictions already complete: "
+                    f"{pred_jsonl} ({output_lines}/{input_lines})"
+                )
+            else:
+                resume_from = max(0, min(output_lines, input_lines))
+                print(
+                    f"[Run] resume {benchmark}/{task_name} from "
+                    f"{resume_from}/{input_lines} -> {pred_jsonl}"
+                )
+        else:
+            if args.force and os.path.exists(pred_jsonl):
+                print(f"[Run] overwrite existing predictions (force): {pred_jsonl}")
+            else:
+                print(f"[Run] {benchmark}/{task_name} -> {pred_jsonl}")
+
+        need_run = args.force or not os.path.exists(pred_jsonl) or resume_from > 0
+        if need_run:
+            extra: Dict[str, Any] = {
+                "question_field": task_cfg.get("question_field", "question"),
+                "benchmark": benchmark,
+            }
+            coord_format = (
+                task_cfg.get("coord_format")
+                or task_cfg.get("coordinate_format")
+            )
+            if coord_format:
+                extra["coord_format"] = coord_format
+            if resume_from > 0:
+                extra["resume_from"] = resume_from
+            if args.engine == "bagel":
+                extra["output_dir"] = os.path.join(
+                    run_outputs,
+                    benchmark,
+                    f"{pred_task_name}_images",
+                )
+            run_inference(
+                engine=args.engine,
+                model_config=model_config,
+                input_jsonl=input_jsonl,
+                output_jsonl=pred_jsonl,
+                image_root=image_root,
+                mode=mode,
+                extra_args=extra,
+            )
+
+        # 3) 评估并写入汇总结构
+        summary = summaries.setdefault(
+            benchmark,
+            {
+                "benchmark": benchmark,
+                "model": model_name,
+                "tasks": {},
+            },
+        )
+        print(f"[Eval] {benchmark}/{task_name}")
+        adapter.evaluate_outputs(task_cfg, predictions_jsonl=pred_jsonl, summary_dict=summary)
+
+    return summaries
+
+
+def _write_run_summaries(
+    summaries: Dict[str, Dict[str, Any]],
+    run_results: str,
+    global_mode: str,
+) -> None:
+    """将单轮 summaries 写入 run_results 目录下的 JSON 文件。"""
+    for benchmark, summary in summaries.items():
+        tasks_info = summary.get("tasks", {})
+        scores = []
+        for info in tasks_info.values():
+            score = info.get("score")
+            if isinstance(score, (int, float)):
+                scores.append(float(score))
+        if scores:
+            summary.setdefault("overall", {})
+            summary["overall"]["avg_score"] = sum(scores) / len(scores)
+
+        out_path = os.path.join(run_results, f"{benchmark}.json")
+        if global_mode:
+            base, ext = os.path.splitext(out_path)
+            out_path = f"{base}_{global_mode}{ext}"
+
+        ensure_dir(os.path.dirname(out_path))
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False)
+        print(f"[Summary] {benchmark} -> {out_path}")
+
+
+def main() -> None:
     ap = argparse.ArgumentParser(description="统一多 benchmark / 多引擎的评测入口脚本")
     # 模型与引擎
     ap.add_argument("--model", type=str, required=True, help="模型路径或标识")
@@ -208,6 +520,19 @@ def main() -> None:
         action="store_true",
         help="若指定，则无视已有输出文件，强制重新推理",
     )
+    # ── 实验批次管理 ──
+    ap.add_argument(
+        "--experiment-tag",
+        type=str,
+        default=None,
+        help="实验标识（默认自动生成时间戳 YYYYMMDD_HHMMSS）",
+    )
+    ap.add_argument(
+        "--num-runs",
+        type=int,
+        default=1,
+        help="重复运行次数（>1 时每轮独立输出，最终聚合 mean/std）",
+    )
     args = ap.parse_args()
 
     # 加载模型配置 YAML
@@ -226,137 +551,66 @@ def main() -> None:
     model_name = args.model.strip("/").split("/")[-1]
     model_config = _build_model_config(args, model_cfg)
 
-    summaries: Dict[str, Dict[str, Any]] = {}
+    # ── 实验批次 ──
+    experiment_id = args.experiment_tag or datetime.now().strftime("%Y%m%d_%H%M%S")
+    num_runs = args.num_runs
 
-    for task_cfg in tasks:
-        task_name = task_cfg["name"]
-        benchmark = task_cfg.get("benchmark")
-        mode = task_cfg.get("mode", global_mode)
-        image_root = task_cfg.get("image_root", defaults.get("image_root"))
+    exp_outputs_root = os.path.join(args.outputs_dir, model_name, experiment_id)
+    exp_results_root = os.path.join(args.results_dir, model_name, experiment_id)
 
-        adapter = get_adapter(benchmark)
+    # 保存配置快照与元信息
+    _save_experiment_meta(
+        exp_outputs_root, experiment_id, args, model_name, global_mode, num_runs, model_cfg,
+    )
 
-        # 1) 准备统一输入 JSONL
-        input_jsonl = build_task_output_path(
-            outputs_root=args.outputs_dir,
-            model_name=model_name,
-            benchmark=benchmark,
-            task_name=f"{task_name}_inputs",
-        )
-        print(f"[Prepare] {benchmark}/{task_name} -> {input_jsonl}")
-        adapter.prepare_inputs(task_cfg, output_jsonl=input_jsonl)
+    # 温度警告
+    _warn_temperature(args, model_cfg, num_runs)
 
-        # 2) 推理：写预测 JSONL（按 mode 区分，避免不同模式覆盖）
-        # 若 task_name 已经带上了模式后缀（如 *_text_cot），则不再重复追加
-        suffix = f"_{mode}"
-        if task_name.endswith(suffix):
-            pred_task_name = task_name
+    print(f"\n{'='*60}")
+    print(f"  Experiment: {experiment_id}")
+    print(f"  Model:      {model_name}")
+    print(f"  Engine:     {args.engine}")
+    print(f"  Mode:       {global_mode}")
+    print(f"  Num runs:   {num_runs}")
+    print(f"  Outputs:    {exp_outputs_root}")
+    print(f"  Results:    {exp_results_root}")
+    print(f"{'='*60}")
+
+    # ── 多轮运行循环 ──
+    all_run_summaries: List[Dict[str, Dict[str, Any]]] = []
+
+    for run_idx in range(num_runs):
+        if num_runs > 1:
+            print(f"\n{'='*60}")
+            print(f"  Run {run_idx + 1} / {num_runs}")
+            print(f"{'='*60}")
+            run_outputs = os.path.join(exp_outputs_root, f"run_{run_idx}")
+            run_results = os.path.join(exp_results_root, f"run_{run_idx}")
         else:
-            pred_task_name = f"{task_name}{suffix}"
-        pred_jsonl = build_task_output_path(
-            outputs_root=args.outputs_dir,
+            run_outputs = exp_outputs_root
+            run_results = exp_results_root
+
+        summaries = _run_single_pass(
+            tasks=tasks,
+            defaults=defaults,
+            args=args,
             model_name=model_name,
-            benchmark=benchmark,
-            task_name=pred_task_name,
+            model_config=model_config,
+            global_mode=global_mode,
+            run_outputs=run_outputs,
+            run_results=run_results,
         )
 
-        # 处理断点续跑 / 跳过逻辑
-        resume_from = 0
-        if not args.force and os.path.exists(pred_jsonl):
-            input_lines = _count_lines(input_jsonl)
-            output_lines = _count_lines(pred_jsonl)
-            if input_lines > 0 and output_lines >= input_lines:
-                print(
-                    f"[Skip] predictions already complete: "
-                    f"{pred_jsonl} ({output_lines}/{input_lines})"
-                )
-            else:
-                resume_from = max(0, min(output_lines, input_lines))
-                print(
-                    f"[Run] resume {benchmark}/{task_name} from "
-                    f"{resume_from}/{input_lines} -> {pred_jsonl}"
-                )
-        else:
-            if args.force and os.path.exists(pred_jsonl):
-                print(f"[Run] overwrite existing predictions (force): {pred_jsonl}")
-            else:
-                print(f"[Run] {benchmark}/{task_name} -> {pred_jsonl}")
+        _write_run_summaries(summaries, run_results, global_mode)
+        all_run_summaries.append(summaries)
 
-        need_run = args.force or not os.path.exists(pred_jsonl) or resume_from > 0
-        if need_run:
-            extra: Dict[str, Any] = {
-                # 基本字段：问题所在的键
-                "question_field": task_cfg.get("question_field", "question"),
-                # 传递 benchmark 名称，便于在引擎内做特定处理（如 CrossPoint 拼接 prompt）
-                "benchmark": benchmark,
-            }
-            # CrossPoint 等坐标任务：传递坐标格式给引擎，用于拼接更精确的输出指令
-            coord_format = (
-                task_cfg.get("coord_format")
-                or task_cfg.get("coordinate_format")
-            )
-            if coord_format:
-                extra["coord_format"] = coord_format
-            # 若存在部分已完成的预测，则在引擎中从指定行继续
-            if resume_from > 0:
-                extra["resume_from"] = resume_from
-            if args.engine == "bagel":
-                # 统一 Bagel 生成图片/元数据的输出目录到 outputs-dir 体系下
-                # 路径示例：data/outputs/<model_name>/<benchmark>/<task_name>_<mode>_images/
-                extra["output_dir"] = os.path.join(
-                    args.outputs_dir,
-                    model_name,
-                    benchmark,
-                    f"{pred_task_name}_images",
-                )
-            run_inference(
-                engine=args.engine,
-                model_config=model_config,
-                input_jsonl=input_jsonl,
-                output_jsonl=pred_jsonl,
-                image_root=image_root,
-                mode=mode,
-                extra_args=extra,
-            )
+    # ── 多 run 聚合 ──
+    if num_runs > 1:
+        _aggregate_summaries(all_run_summaries, exp_results_root, model_name, global_mode)
 
-        # 3) 评估并写入汇总结构
-        summary = summaries.setdefault(
-            benchmark,
-            {
-                "benchmark": benchmark,
-                "model": model_name,
-                "tasks": {},
-            },
-        )
-        print(f"[Eval] {benchmark}/{task_name}")
-        adapter.evaluate_outputs(task_cfg, predictions_jsonl=pred_jsonl, summary_dict=summary)
-
-    # 4) 每个 benchmark 单独写 summary JSON（按 mode 区分文件，避免覆盖）
-    for benchmark, summary in summaries.items():
-        tasks_info = summary.get("tasks", {})
-        scores = []
-        for info in tasks_info.values():
-            score = info.get("score")
-            if isinstance(score, (int, float)):
-                scores.append(float(score))
-        if scores:
-            summary.setdefault("overall", {})
-            summary["overall"]["avg_score"] = sum(scores) / len(scores)
-
-        out_path = build_benchmark_results_path(
-            results_root=args.results_dir,
-            model_name=model_name,
-            benchmark=benchmark,
-        )
-        # 在文件名中加入 mode 后缀，例如 spatial_consistency_qa.json
-        if global_mode:
-            base, ext = os.path.splitext(out_path)
-            out_path = f"{base}_{global_mode}{ext}"
-
-        ensure_dir(os.path.dirname(out_path))
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2, ensure_ascii=False)
-        print(f"[Summary] {benchmark} -> {out_path}")
+    print(f"\n{'='*60}")
+    print(f"  Experiment {experiment_id} complete!")
+    print(f"{'='*60}")
 
 
 if __name__ == "__main__":
