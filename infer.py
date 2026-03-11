@@ -244,15 +244,104 @@ def setup_model(args, arch_config: Optional[Dict[str, Any]] = None):
                 if k in device_map:
                     device_map[k] = first_device
 
-    print("Loading checkpoint...")
-    model = load_checkpoint_and_dispatch(
-        model,
-        checkpoint=checkpoint_path,
-        device_map=device_map,
-        offload_buffers=False,
-        dtype=torch.bfloat16,
-        force_hooks=True,
-    )
+    # ---- Merge LoRA weights if the checkpoint uses LoRA-decomposed format ----
+    # Some finetuned checkpoints store ViT q_proj / v_proj as:
+    #   {prefix}.original.weight, {prefix}.lora_a.weight, {prefix}.lora_b.weight
+    # instead of the standard {prefix}.weight expected by the model definition.
+    # Detect this and merge in-memory before dispatching (no temp file needed).
+    from safetensors import safe_open
+    _needs_merge = False
+    with safe_open(checkpoint_path, framework="pt") as _f:
+        _ckpt_keys = set(_f.keys())
+        _needs_merge = any(k.endswith(".lora_a.weight") for k in _ckpt_keys)
+
+    if _needs_merge:
+        print("Detected LoRA-decomposed weights in checkpoint, merging in-memory...")
+        _merged_state = {}
+        with safe_open(checkpoint_path, framework="pt") as _f:
+            for k in _f.keys():
+                _merged_state[k] = _f.get_tensor(k)
+
+        # Collect prefixes that have LoRA decomposition
+        _lora_prefixes = set()
+        for k in list(_merged_state.keys()):
+            if k.endswith(".lora_a.weight"):
+                _lora_prefixes.add(k[: -len(".lora_a.weight")])
+
+        for prefix in _lora_prefixes:
+            orig_w = _merged_state.pop(f"{prefix}.original.weight")
+            lora_a = _merged_state.pop(f"{prefix}.lora_a.weight")
+            lora_b = _merged_state.pop(f"{prefix}.lora_b.weight")
+            merged_w = orig_w + lora_b @ lora_a
+            _merged_state[f"{prefix}.weight"] = merged_w
+
+            orig_b_key = f"{prefix}.original.bias"
+            if orig_b_key in _merged_state:
+                _merged_state[f"{prefix}.bias"] = _merged_state.pop(orig_b_key)
+
+        print(f"Merged {len(_lora_prefixes)} LoRA prefixes, loading from state_dict...")
+
+        # Load merged weights directly from memory using accelerate's
+        # set_module_tensor_to_device, bypassing the need for a temp file.
+        from accelerate.utils import set_module_tensor_to_device
+        from accelerate import dispatch_model
+
+        # First, load the merged state_dict into the meta model
+        _model_keys = set(n for n, _ in model.named_parameters())
+        _model_keys |= set(n for n, _ in model.named_buffers())
+        _missing = []
+        _unexpected = []
+        for k in _merged_state:
+            if k not in _model_keys:
+                _unexpected.append(k)
+        for k in _model_keys:
+            if k not in _merged_state:
+                _missing.append(k)
+
+        if _unexpected:
+            print(f"Some weights of the checkpoint were not used when initializing Bagel: "
+                  f"{set(_unexpected)}. This may or may not be an issue.")
+
+        # Materialize all parameters onto the target devices according to device_map
+        for name, param in list(model.named_parameters()):
+            if name in _merged_state:
+                # Determine target device from device_map
+                _target_device = "cpu"
+                for _map_key in sorted(device_map.keys(), key=len, reverse=True):
+                    if name == _map_key or name.startswith(_map_key + "."):
+                        _target_device = device_map[_map_key]
+                        break
+                set_module_tensor_to_device(
+                    model, name, _target_device,
+                    value=_merged_state[name].to(torch.bfloat16),
+                    tied_params_map={},
+                )
+        for name, buf in list(model.named_buffers()):
+            if name in _merged_state:
+                _target_device = "cpu"
+                for _map_key in sorted(device_map.keys(), key=len, reverse=True):
+                    if name == _map_key or name.startswith(_map_key + "."):
+                        _target_device = device_map[_map_key]
+                        break
+                set_module_tensor_to_device(
+                    model, name, _target_device,
+                    value=_merged_state[name].to(torch.bfloat16),
+                    tied_params_map={},
+                )
+        del _merged_state
+
+        # Dispatch the model (attach hooks for multi-GPU)
+        model = dispatch_model(model, device_map=device_map, force_hooks=True)
+    else:
+        print("Loading checkpoint...")
+        model = load_checkpoint_and_dispatch(
+            model,
+            checkpoint=checkpoint_path,
+            device_map=device_map,
+            offload_buffers=False,
+            dtype=torch.bfloat16,
+            force_hooks=True,
+        )
 
     model = model.eval()
     print(f"Model loaded! dtype: {next(model.parameters()).dtype}")
