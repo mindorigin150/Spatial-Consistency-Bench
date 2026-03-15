@@ -30,6 +30,33 @@ RESULTS_DIR = os.path.join(PROJECT_ROOT, 'data', 'results')
 FIGURES_DIR = os.path.join(PROJECT_ROOT, 'data', 'figures')
 os.makedirs(FIGURES_DIR, exist_ok=True)
 
+# ── Per-run output subdirectory ──
+# Call set_figures_subdir() at the start of each run to avoid overwriting
+# previous outputs.  If never called, figures go directly into FIGURES_DIR
+# (backward-compatible).
+_figures_output_dir: str = FIGURES_DIR
+
+
+def set_figures_subdir(label: str = '') -> str:
+    """Create and activate a named subdirectory under FIGURES_DIR.
+
+    Parameters
+    ----------
+    label : str
+        A human-readable tag (e.g. config title or run-mode).  Non-filesystem
+        characters are replaced with underscores.  Same label → same folder
+        (intentional overwrite is fine).
+
+    Returns
+    -------
+    str  – the absolute path of the output directory.
+    """
+    global _figures_output_dir
+    safe_label = re.sub(r'[^\w\-]+', '_', label).strip('_') if label else 'default'
+    _figures_output_dir = os.path.join(FIGURES_DIR, safe_label)
+    os.makedirs(_figures_output_dir, exist_ok=True)
+    return _figures_output_dir
+
 # ──────────────────────────────────────────────────────────────
 # Display-name registries (optional beautifiers)
 # Unknown names pass through unchanged.
@@ -268,8 +295,8 @@ def get_run_mode_display(name):
 # Save helper
 # ──────────────────────────────────────────────────────────────
 def savefig(fig, name):
-    """Save figure to FIGURES_DIR as PNG."""
-    path = os.path.join(FIGURES_DIR, f'{name}.png')
+    """Save figure to the current output directory as PNG."""
+    path = os.path.join(_figures_output_dir, f'{name}.png')
     fig.savefig(path)
     print(f'  Saved: {path}')
 

@@ -1,0 +1,12 @@
+defaults:
+  mode: qa
+  benchmark: mindcube
+  image_root: /root/ybq/Spatial-Consistency-Bench/MindCube/data
+
+tasks:
+  - name: mindcube_tinybench_qa
+    benchmark: mindcube
+    input_path: /root/ybq/Spatial-Consistency-Bench/MindCube/data/prompts/general/MindCube_tinybench_raw_qa_blind.jsonl
+    eval_type: choice
+    question_field: question       # G2a 用 question; G2b 可改为 input_prompt
+    gt_field: gt_answer

@@ -498,7 +498,8 @@ def process_sample_simple(
     inferencer: InterleaveInferencer,
     image_base_dir: str,
     inference_hyper: Dict[str, Any],
-    system_prompt: str
+    system_prompt: str,
+    image_first: bool = False,
 ) -> Dict[str, Any]:
     """Process a single sample without CoT (understanding only)"""
 
@@ -536,7 +537,7 @@ def process_sample_simple(
 
         # Prepare input
         if images:
-            current_input = [question] + images
+            current_input = images + [question] if image_first else [question] + images
         else:
             current_input = [question]
 
@@ -981,6 +982,7 @@ def _run_bagel_with_args(args) -> None:
                     image_base_dir=args.image_base_dir,
                     inference_hyper=inference_hyper,
                     system_prompt=system_prompt,
+                    image_first=inf_cfg.get("image_first", False),
                 )
 
             if result['success']:

@@ -39,6 +39,7 @@ from plot_utils import (
     get_run_mode_display,
     grouped_bar_chart,
     FIGURES_DIR,
+    set_figures_subdir,
 )
 
 # ══════════════════════════════════════════════════════════════
@@ -508,6 +509,10 @@ def main():
         if title_prefix:
             print(f'  Plot title prefix: {title_prefix}')
 
+        # Create a unique output subdirectory so previous plots are not overwritten
+        out_dir = set_figures_subdir(title_prefix or os.path.splitext(os.path.basename(args.config))[0])
+        print(f'  Output directory : {out_dir}')
+
         print('=' * 60)
         print('  Generating benchmark visualisations (config mode)')
         print('=' * 60)
@@ -539,6 +544,11 @@ def main():
                 return
             modes = [args.mode]
 
+        # Create a unique output subdirectory so previous plots are not overwritten
+        mode_tag = args.mode if args.mode else 'all'
+        out_dir = set_figures_subdir(mode_tag)
+        print(f'  Output directory : {out_dir}')
+
         print('=' * 60)
         print('  Generating benchmark visualisations')
         print('=' * 60)
@@ -550,8 +560,9 @@ def main():
             print(f'{"─" * 60}')
             generate_plots_for_mode(all_results[run_mode], run_mode, suffix)
 
+    from plot_utils import _figures_output_dir
     print(f'\n{"=" * 60}')
-    print(f'  Done!  Figures saved to: {FIGURES_DIR}')
+    print(f'  Done!  Figures saved to: {_figures_output_dir}')
     print(f'{"=" * 60}')
 
 

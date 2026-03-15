@@ -51,8 +51,7 @@ def _build_unified_records(task_cfg: Dict[str, Any]) -> Iterable[Dict[str, Any]]
                     or record.get("uid")
                     or f"{task_name}_{counter}"
                 )
-            if "question" not in record:
-                record["question"] = record.get(question_field, "")
+            record["question"] = record.get(question_field, record.get("question", ""))
             if gt_field and "gt_answer" not in record and gt_field in record:
                 record["gt_answer"] = record.get(gt_field)
             if "images" not in record:
