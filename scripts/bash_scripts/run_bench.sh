@@ -4,7 +4,7 @@
 #        bash scripts/bash_scripts/run_bench.sh models/bagel_co3d_v8_3000 config/model/temperature/bagel_0_easi.yaml
 
 MODEL=${1:?'请传入模型路径，例如 models/BAGEL-7B-MoT'}
-MODEL_CONFIG=${2:-config/model/temperature/bagel_0.yaml}
+MODEL_CONFIG=${2:-config/model/bagel_easi.yaml}
 
 run() {
     echo ">>> $*"
