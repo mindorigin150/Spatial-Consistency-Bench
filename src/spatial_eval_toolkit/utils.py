@@ -109,6 +109,27 @@ def parse_options_from_question(question: Optional[str]) -> Dict[str, str]:
                 if key and value:
                     opts[key] = value
 
+    # 第三种兼容：选项内联在问题末尾，无 "Options:" 前缀，例如
+    # "... what is behind me? A. Wooden dining table B. Brown curtains C. TV D. Sofa"
+    # 策略：从文本中找到第一个 "A." 位置开始，用同一正则提取连续选项，
+    # 并要求至少解析出两个以上才视为有效（避免误匹配普通文本中的 "A."）。
+    if not opts:
+        inline_start = re.search(r"(?:^|\s)A\s*[\.\):：]\s*", text)
+        if inline_start:
+            tail = text[inline_start.start():]
+            pattern = re.compile(
+                r"([A-Za-z])\s*[\.\):：]\s*(.*?)(?=(?:\s[A-Za-z]\s*[\.\):：])|\Z)",
+                re.DOTALL,
+            )
+            inline_opts: Dict[str, str] = {}
+            for m_opt in pattern.finditer(tail):
+                key = m_opt.group(1).upper()
+                value = m_opt.group(2).strip(" \n\t.,;")
+                if key and value:
+                    inline_opts[key] = value
+            if len(inline_opts) >= 2:
+                opts = inline_opts
+
     return opts
 
 

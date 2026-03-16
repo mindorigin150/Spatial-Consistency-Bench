@@ -11,7 +11,9 @@ from typing import Any, Dict, Iterable, List
 from ..utils import (
     collect_images_from_item,
     ensure_dir,
+    guess_letter_from_pred,
     load_jsonl,
+    parse_options_from_question,
     save_jsonl,
 )
 
@@ -71,6 +73,56 @@ def prepare_inputs(task_cfg: Dict[str, Any], output_jsonl: str) -> None:
     save_jsonl(output_jsonl, _build_unified_records(task_cfg))
 
 
+def _normalize_answers(predictions_jsonl: str) -> str:
+    """将文本答案归一化为字母格式，写入临时文件后返回其路径。
+
+    MindCube 官方评估器只识别 A-E 字母。当模型输出完整选项文本
+    （如 "Light purple sofa"）时，需要根据问题中的选项列表将其
+    映射回对应字母（如 "D. Light purple sofa"）。
+
+    如果答案已是字母或无法映射，保持不变。
+    """
+    import json
+    import os
+    import re
+    import tempfile
+
+    # 快速检测是否有字母格式的 answer——如果只是字母就不用匹配
+    _letter_re = re.compile(r"^[A-E](?:\.|$)")
+
+    records = list(load_jsonl(predictions_jsonl))
+    changed = 0
+    for rec in records:
+        ans = rec.get("answer", "")
+        if not ans or _letter_re.match(ans.strip()):
+            continue
+        q = rec.get("question", "")
+        opts = parse_options_from_question(q)
+        if not opts:
+            continue
+        letter = guess_letter_from_pred(ans, opts)
+        if letter:
+            # 写成 "D. Light purple sofa" 格式，确保 MindCube 的
+            # `extract_answer` 能可靠提取字母
+            opt_text = opts.get(letter, "")
+            rec["answer"] = f"{letter}. {opt_text}" if opt_text else letter
+            changed += 1
+
+    if changed == 0:
+        return predictions_jsonl
+
+    # 写入临时文件
+    out_dir = os.path.dirname(predictions_jsonl)
+    fd, tmp_path = tempfile.mkstemp(
+        suffix="_normalized.jsonl", dir=out_dir or "."
+    )
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    print(f"[MindCube] Normalized {changed}/{len(records)} text answers -> letter format")
+    return tmp_path
+
+
 def evaluate_outputs(
     task_cfg: Dict[str, Any],
     predictions_jsonl: str,
@@ -109,8 +161,16 @@ def evaluate_outputs(
             f"请确保 MindCube 源码完整且依赖已安装"
         )
 
+    # 答案归一化：将模型输出的文本答案（如 "Light purple sofa"）映射回
+    # 选项字母（如 "D"），以兼容 MindCube 官方评估器只识别字母的限制。
+    normalized_jsonl = _normalize_answers(predictions_jsonl)
+
     # 调用 MindCube 官方评估
-    eval_results = auto_evaluate(predictions_jsonl)
+    eval_results = auto_evaluate(normalized_jsonl)
+
+    # 清理临时归一化文件
+    if normalized_jsonl != predictions_jsonl:
+        os.remove(normalized_jsonl)
 
     # 提取评估结果
     results = eval_results.get("results", {})
