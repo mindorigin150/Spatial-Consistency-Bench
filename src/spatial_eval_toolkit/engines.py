@@ -402,6 +402,9 @@ def bagel_engine(
     coord_format = extra_args.get("coord_format") or extra_args.get("coordinate_format")
     if coord_format:
         kwargs["coord_format"] = coord_format
+    question_field = extra_args.get("question_field")
+    if question_field:
+        kwargs["question_field"] = question_field
 
     # mode 校验
     if mode not in ("qa", "text_cot", "interleaved_cot"):

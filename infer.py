@@ -370,7 +370,7 @@ def load_images(image_paths: List[str], image_base_dir: str) -> List[Image.Image
             return None
     return images
 
-def load_question(sample: Dict[str, Any]) -> str:
+def load_question(sample: Dict[str, Any], question_field: str | None = None) -> str:
     """
     Extract quesitons from sample
     Supporting formats:
@@ -378,7 +378,12 @@ def load_question(sample: Dict[str, Any]) -> str:
     1. Question
     2. question
     3. input_prompt
+
+    If *question_field* is provided and present in *sample*, it takes priority.
     """
+    if question_field and question_field in sample:
+        return sample[question_field]
+
     questions_to_get = ['question', 'Question', 'input_prompt']
     question = ''
     for key in questions_to_get:
@@ -500,12 +505,13 @@ def process_sample_simple(
     inference_hyper: Dict[str, Any],
     system_prompt: str,
     image_first: bool = False,
+    question_field: str | None = None,
 ) -> Dict[str, Any]:
     """Process a single sample without CoT (understanding only)"""
 
     sample_id = sample.get('id', sample.get('idx', 'unknown'))
     # question = sample.get('question', sample.get('input_prompt', ''))
-    question = load_question(sample)
+    question = load_question(sample, question_field=question_field)
 
     image_paths = get_sample_image_paths(sample)
     # gt_answer = sample.get('gt_answer', '')
@@ -581,12 +587,13 @@ def process_sample_cot(
     system_prompt: str,
     max_iterations: int = 10,
     save_artifacts: bool = False,
+    question_field: str | None = None,
 ) -> Dict[str, Any]:
     """Process a single sample with full CoT reasoning and image generation"""
 
     sample_id = sample.get('id', sample.get('idx', 'unknown'))
     # question = sample.get('question', sample.get('input_prompt', ''))
-    question = load_question(sample)
+    question = load_question(sample, question_field=question_field)
 
     image_paths = get_sample_image_paths(sample)
     # gt_answer = sample.get('gt_answer', '')
@@ -782,6 +789,7 @@ def run_bagel_inference(
     base_model_path: str | None = None,
     max_think_token_n: int = 1000,
     model_yaml_config: dict | None = None,    # ← 新增：完整 YAML 配置
+    question_field: str | None = None,
 ) -> None:
     """供外部（如 engines.py）调用的 Bagel 批量推理入口。"""
     args = argparse.Namespace(
@@ -813,6 +821,7 @@ def run_bagel_inference(
         quiet=not verbose,
         max_think_token_n=max_think_token_n,
         model_yaml_config=model_yaml_config,
+        question_field=question_field,
     )
     _run_bagel_with_args(args)
 
@@ -855,6 +864,8 @@ def _run_bagel_with_args(args) -> None:
     arch_cfg = yaml_cfg.get("architecture", {})
     inf_cfg = yaml_cfg.get("inference", {})
     prompts_cfg = yaml_cfg.get("system_prompts", {})
+
+    question_field = getattr(args, "question_field", None)
 
     # Set random seed
     import random
@@ -974,6 +985,7 @@ def _run_bagel_with_args(args) -> None:
                     system_prompt=system_prompt,
                     max_iterations=args.max_cot_iterations,
                     save_artifacts=getattr(args, "save_cot_artifacts", False),
+                    question_field=question_field,
                 )
             else:
                 result = process_sample_simple(
@@ -983,6 +995,7 @@ def _run_bagel_with_args(args) -> None:
                     inference_hyper=inference_hyper,
                     system_prompt=system_prompt,
                     image_first=inf_cfg.get("image_first", False),
+                    question_field=question_field,
                 )
 
             if result['success']:
