@@ -2,17 +2,15 @@ defaults:
   # 统一推理模式（可选：qa / text_cot / interleaved_cot），也可以在单个 task 覆盖
   mode: qa
   benchmark: spatial_consistency
-  # 图片根目录，建议使用相对路径 + CLI 的 --data-root 控制
+  # 图片根目录 fallback，各 task 可覆盖
   image_root: /root/ybq/Spatial-Consistency-Bench
 
 tasks:
   - name: camera_pose_qa
     benchmark: spatial_consistency
-    # Spatial-Consistency 适配器优先使用 test_files / file_root
     test_files:
       - data/spatial_consistency/camera_pose/minibatch.jsonl
-    # 若某个 task 图片根目录不同，可在这里覆盖
-    # image_root: data/spatial_consistency/images
+    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/camera_pose
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -21,6 +19,7 @@ tasks:
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/view_synthesis/minibatch.jsonl
+    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/view_synthesis
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -29,6 +28,7 @@ tasks:
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/point_matching/minibatch.jsonl
+    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/point_matching
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -37,6 +37,7 @@ tasks:
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/depth_estimation/minibatch.jsonl
+    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/depth_estimation
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -45,6 +46,7 @@ tasks:
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/identity_matching/minibatch.jsonl
+    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/identity_matching
     eval_type: choice
     question_field: question
     gt_field: gt_answer
