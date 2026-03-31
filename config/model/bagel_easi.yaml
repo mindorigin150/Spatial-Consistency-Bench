@@ -60,7 +60,9 @@ modes:
 
 # --- System Prompts（按 mode 键索引） ---
 system_prompts:
-  qa: ''                     # EASI: 无 system prompt
+  qa: >-
+    You are a visual question answering assistant.
+    Answer the question directly in the format '<answer>Final Answer: <answer here></answer>'.
   text_cot: >-
     You are an AI reasoning assistant capable of step-by-step text chain of thought.
     Wrap your reasoning with <think></think> tokens.
