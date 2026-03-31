@@ -153,6 +153,10 @@ def guess_letter_from_pred(
     m = re.match(r"^\s*([A-Za-z])\s*[\.\):：]", prediction)
     if m:
         return m.group(1).upper()
+    # "Point A", "Option B", "Answer C" 等常见格式
+    m = re.match(r"^\s*(?:point|option|answer|choice)\s+([A-Za-z])\b", prediction, re.IGNORECASE)
+    if m:
+        return m.group(1).upper()
     prediction_norm = norm_text(prediction)
     if options_map:
         normalized_options = {

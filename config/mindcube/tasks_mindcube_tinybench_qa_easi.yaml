@@ -1,12 +1,12 @@
 defaults:
   mode: qa
   benchmark: mindcube
-  image_root: /root/ybq/Spatial-Consistency-Bench/MindCube/data
+  image_root: /root/ybq/Spatial-Consistency-Bench/data/mindcube
 
 tasks:
   - name: mindcube_tinybench_qa
     benchmark: mindcube
-    input_path: /root/ybq/Spatial-Consistency-Bench/MindCube/data/prompts/general/MindCube_tinybench_raw_qa_aligned.jsonl
+    input_path: /root/ybq/Spatial-Consistency-Bench/data/MindCube_tinybench.jsonl
     eval_type: choice
     question_field: input_prompt   # EASI: 使用 input_prompt 字段（对齐 G3 锚点）
     gt_field: gt_answer

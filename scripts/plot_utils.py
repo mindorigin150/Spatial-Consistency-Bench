@@ -342,6 +342,7 @@ def grouped_bar_chart(
 
     fig, ax = plt.subplots(figsize=figsize)
     positions = np.arange(n_groups, dtype=float)
+    _group_labels_info = {}  # group_index -> [(x, y_top, text), ...]
 
     for i in range(n_models):
         offset = (i - (n_models - 1) / 2) * bar_w
@@ -386,12 +387,41 @@ def grouped_bar_chart(
                     label_text = f'{h:.1f}\u00b1{err_val:.1f}%'
                 else:
                     label_text = value_fmt.format(h)
+                x = bar.get_x() + bar.get_width() / 2
+                y_top = h + 0.5 + (err_val if err_val else 0)
+                if j not in _group_labels_info:
+                    _group_labels_info[j] = []
+                _group_labels_info[j].append((x, y_top, label_text))
+
+    # --- Resolve overlapping labels for vertical bars ---
+    if _group_labels_info:
+        y_max = scores.max()
+        if ylim_max:
+            y_range = ylim_max
+        else:
+            y_range = max(y_max * 1.25, 10)
+        min_gap = y_range * 0.025  # ~2.5% of y-axis range
+
+        for grp_idx in sorted(_group_labels_info):
+            items = _group_labels_info[grp_idx]
+            # Sort by x so we process left-to-right within the group
+            items.sort(key=lambda t: t[0])
+            adjusted_ys = []
+            for k, (x, y_top, text) in enumerate(items):
+                adj_y = y_top
+                if k > 0 and adj_y - adjusted_ys[k - 1] < min_gap:
+                    adj_y = adjusted_ys[k - 1] + min_gap
+                adjusted_ys.append(adj_y)
                 ax.text(
-                    bar.get_x() + bar.get_width() / 2,
-                    h + 0.5 + (err_val if err_val else 0),
-                    label_text,
+                    x, adj_y, text,
                     ha='center', va='bottom', fontsize=9, fontweight='bold',
                 )
+                # Draw a subtle connector line if the label was pushed up
+                if adj_y - y_top > min_gap * 0.3:
+                    ax.plot(
+                        [x, x], [y_top, adj_y],
+                        color='grey', linewidth=0.6, alpha=0.5, zorder=2,
+                    )
 
     if horizontal:
         ax.set_yticks(positions)
@@ -404,7 +434,7 @@ def grouped_bar_chart(
         ax.set_xticks(positions)
         ax.set_xticklabels(group_labels, fontsize=11)
         ax.set_ylabel(ylabel, fontsize=13)
-        top = ylim_max if ylim_max else max(scores.max() * 1.25, 10)
+        top = ylim_max if ylim_max else max(y_max * 1.25, 10) if _group_labels_info else max(scores.max() * 1.25, 10)
         ax.set_ylim(0, top)
 
     ax.set_title(title, fontsize=15, fontweight='bold')

@@ -53,7 +53,13 @@ def evaluate_choice(
             options_map = parse_options_from_question(q)
             pred_letter = guess_letter_from_pred(pred_extracted, options_map)
 
-            ok = pred_letter == gt_letter
+            if not options_map and not pred_letter:
+                # 非标准选择题（如整数、yes/no），直接比较
+                ok = pred_extracted.strip().upper() == gt_letter
+                pred_mapped_display = pred_extracted.strip().upper()
+            else:
+                ok = pred_letter == gt_letter
+                pred_mapped_display = pred_letter
             correct += int(ok)
 
             if not ok and len(errors) < 50:
@@ -64,7 +70,7 @@ def evaluate_choice(
                         or item.get("sequence"),
                         "gt": gt_letter,
                         "pred": pred_extracted,
-                        "pred_mapped": pred_letter,
+                        "pred_mapped": pred_mapped_display,
                         "opts": options_map,
                     }
                 )

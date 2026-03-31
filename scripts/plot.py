@@ -112,11 +112,21 @@ def _extract_mmsi_subcategories(data):
     return out
 
 
+def _extract_spatial_consistency_subcategories(data):
+    """Spatial Consistency: per-task accuracy."""
+    out = {}
+    for task_name, task_data in data['tasks'].items():
+        label = task_name.replace('_qa', '').replace('_', ' ').title()
+        out[label] = task_data['score'] * 100
+    return out
+
+
 #  Registry — add new benchmarks here.
 BENCHMARK_BREAKDOWN_EXTRACTORS = {
-    'crosspoint': _extract_crosspoint_subcategories,
-    'mindcube':   _extract_mindcube_subcategories,
-    'mmsi_bench': _extract_mmsi_subcategories,
+    'crosspoint':          _extract_crosspoint_subcategories,
+    'mindcube':            _extract_mindcube_subcategories,
+    'mmsi_bench':          _extract_mmsi_subcategories,
+    'spatial_consistency': _extract_spatial_consistency_subcategories,
 }
 
 # Separate: extraction-rate chart only for crosspoint
@@ -303,9 +313,35 @@ def plot_mmsi_breakdown(mode_results, models, cmap, suffix,
     plt.close(fig)
 
 
+def plot_spatial_consistency_breakdown(mode_results, models, cmap, suffix,
+                                       *, use_labels_as_display=False):
+    """Fig 6: Spatial Consistency per-task accuracy."""
+    all_cats = _collect_common_keys(mode_results, models, 'spatial_consistency',
+                                     _extract_spatial_consistency_subcategories)
+    if not all_cats:
+        return
+    scores = _build_score_matrix(mode_results, models, 'spatial_consistency',
+                                  _extract_spatial_consistency_subcategories, all_cats)
+
+    if use_labels_as_display:
+        model_labels = list(models)
+    else:
+        model_labels = [get_model_display(m) for m in models]
+
+    fig, ax = grouped_bar_chart(
+        scores, all_cats,
+        model_labels,
+        [cmap[m] for m in models],
+        ylabel='Accuracy (%)',
+        title='Spatial Consistency: Per-Task Accuracy Breakdown',
+    )
+    savefig(fig, f'spatial_consistency_breakdown{suffix}')
+    plt.close(fig)
+
+
 def plot_radar_chart(mode_results, models, benchmarks, cmap, suffix,
                      *, use_labels_as_display=False):
-    """Fig 6: Radar (spider) chart — overall + sub-indicators."""
+    """Fig 7: Radar (spider) chart — overall + sub-indicators."""
     dims = []       # (label, extractor_func_or_None, bench, cat_key_or_None)
     dim_labels = []
 
@@ -443,40 +479,47 @@ def generate_plots_for_mode(mode_results, run_mode, suffix='',
     common_kw = dict(use_labels_as_display=use_labels_as_display)
 
     # Fig 1: Overall comparison (always)
-    print('\n  [1/6] Overall comparison')
+    print('\n  [1/7] Overall comparison')
     plot_overall_comparison(mode_results, models, benchmarks, cmap, suffix,
                             errorbars_mode=errorbars_mode, **common_kw)
 
     # Fig 2: CrossPoint breakdown
     if any('crosspoint' in mode_results.get(m, {}) for m in models):
-        print('  [2/6] CrossPoint breakdown')
+        print('  [2/7] CrossPoint breakdown')
         plot_crosspoint_breakdown(mode_results, models, cmap, suffix, **common_kw)
     else:
-        print('  [2/6] CrossPoint breakdown — SKIPPED (no data)')
+        print('  [2/7] CrossPoint breakdown — SKIPPED (no data)')
 
     # Fig 3: CrossPoint extraction rate
     if any('crosspoint' in mode_results.get(m, {}) for m in models):
-        print('  [3/6] CrossPoint extraction rate')
+        print('  [3/7] CrossPoint extraction rate')
         plot_crosspoint_extraction(mode_results, models, cmap, suffix, **common_kw)
     else:
-        print('  [3/6] CrossPoint extraction rate — SKIPPED (no data)')
+        print('  [3/7] CrossPoint extraction rate — SKIPPED (no data)')
 
     # Fig 4: MindCube breakdown
     if any('mindcube' in mode_results.get(m, {}) for m in models):
-        print('  [4/6] MindCube breakdown')
+        print('  [4/7] MindCube breakdown')
         plot_mindcube_breakdown(mode_results, models, cmap, suffix, **common_kw)
     else:
-        print('  [4/6] MindCube breakdown — SKIPPED (no data)')
+        print('  [4/7] MindCube breakdown — SKIPPED (no data)')
 
     # Fig 5: MMSI breakdown
     if any('mmsi_bench' in mode_results.get(m, {}) for m in models):
-        print('  [5/6] MMSI-Bench breakdown')
+        print('  [5/7] MMSI-Bench breakdown')
         plot_mmsi_breakdown(mode_results, models, cmap, suffix, **common_kw)
     else:
-        print('  [5/6] MMSI-Bench breakdown — SKIPPED (no data)')
+        print('  [5/7] MMSI-Bench breakdown — SKIPPED (no data)')
 
-    # Fig 6: Radar chart
-    print('  [6/6] Radar chart')
+    # Fig 6: Spatial Consistency breakdown
+    if any('spatial_consistency' in mode_results.get(m, {}) for m in models):
+        print('  [6/7] Spatial Consistency breakdown')
+        plot_spatial_consistency_breakdown(mode_results, models, cmap, suffix, **common_kw)
+    else:
+        print('  [6/7] Spatial Consistency breakdown — SKIPPED (no data)')
+
+    # Fig 7: Radar chart
+    print('  [7/7] Radar chart')
     plot_radar_chart(mode_results, models, benchmarks, cmap, suffix, **common_kw)
 
 
