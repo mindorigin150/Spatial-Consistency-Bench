@@ -438,8 +438,10 @@ def grouped_bar_chart(
         ax.set_ylim(0, top)
 
     ax.set_title(title, fontsize=15, fontweight='bold')
-    ax.legend(fontsize=11, framealpha=0.9,
-              loc='lower right' if horizontal else 'best')
+    ax.legend(fontsize=10, framealpha=0.9,
+              loc='upper center', bbox_to_anchor=(0.5, -0.12),
+              ncol=min(n_models, 4), borderaxespad=0.)
     ax.set_axisbelow(True)
     fig.tight_layout()
+    fig.subplots_adjust(bottom=0.25)
     return fig, ax
