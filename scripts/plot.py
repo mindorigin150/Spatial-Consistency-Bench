@@ -254,7 +254,8 @@ def plot_crosspoint_extraction(mode_results, models, cmap, suffix,
         [cmap[m] for m in models],
         ylabel='Extraction Rate (%)',
         title='CrossPoint: Response Extraction Rate by Category',
-        horizontal=True,
+        horizontal=False,
+        ylim_min=max(0, float(scores.min()) - 10),
         ylim_max=110,
     )
     savefig(fig, f'extraction_rate{suffix}')
@@ -422,8 +423,9 @@ def plot_radar_chart(mode_results, models, benchmarks, cmap, suffix,
 
     ax.set_title('Multi-Dimensional Model Comparison',
                  fontsize=15, fontweight='bold', y=1.08)
-    ax.legend(loc='upper right', bbox_to_anchor=(1.3, 1.1),
-              fontsize=11, framealpha=0.9)
+    ax.legend(fontsize=10, framealpha=0.9,
+              loc='upper center', bbox_to_anchor=(0.5, -0.08),
+              ncol=min(len(models), 4), borderaxespad=0.)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
     savefig(fig, f'radar_chart{suffix}')

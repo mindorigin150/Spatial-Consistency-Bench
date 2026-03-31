@@ -315,8 +315,9 @@ def grouped_bar_chart(
     title='',
     horizontal=False,
     figsize=None,
+    ylim_min=None,
     ylim_max=None,
-    value_fmt='{:.1f}%',
+    value_fmt='{:.1f}',
 ):
     """
     Draw a grouped bar chart (vertical or horizontal) and return (fig, ax).
@@ -331,14 +332,14 @@ def grouped_bar_chart(
     horizontal : if True draw barh instead of bar
     """
     n_models, n_groups = scores.shape
-    bar_total = 0.8
+    bar_total = 0.9
     bar_w = bar_total / max(n_models, 1)
 
     if figsize is None:
         if horizontal:
-            figsize = (11, max(4, 1.2 * n_groups))
+            figsize = (8, max(4, 1.5 * n_models * n_groups / 5))
         else:
-            figsize = (max(8, 2 * n_groups), 6)
+            figsize = (max(8, 2 * n_groups, 0.45 * n_models * n_groups), 7)
 
     fig, ax = plt.subplots(figsize=figsize)
     positions = np.arange(n_groups, dtype=float)
@@ -363,7 +364,7 @@ def grouped_bar_chart(
                 w = bar.get_width()
                 err_val = model_yerr[j] if model_yerr is not None else None
                 if err_val is not None and err_val > 0:
-                    label_text = f'{w:.1f}\u00b1{err_val:.1f}%'
+                    label_text = f'{w:.1f}\u00b1{err_val:.1f}'
                 else:
                     label_text = value_fmt.format(w)
                 ax.text(
@@ -384,7 +385,7 @@ def grouped_bar_chart(
                 h = bar.get_height()
                 err_val = model_yerr[j] if model_yerr is not None else None
                 if err_val is not None and err_val > 0:
-                    label_text = f'{h:.1f}\u00b1{err_val:.1f}%'
+                    label_text = f'{h:.1f}\u00b1{err_val:.1f}'
                 else:
                     label_text = value_fmt.format(h)
                 x = bar.get_x() + bar.get_width() / 2
@@ -393,35 +394,15 @@ def grouped_bar_chart(
                     _group_labels_info[j] = []
                 _group_labels_info[j].append((x, y_top, label_text))
 
-    # --- Resolve overlapping labels for vertical bars ---
+    # --- Place labels directly above bars ---
     if _group_labels_info:
         y_max = scores.max()
-        if ylim_max:
-            y_range = ylim_max
-        else:
-            y_range = max(y_max * 1.25, 10)
-        min_gap = y_range * 0.025  # ~2.5% of y-axis range
-
         for grp_idx in sorted(_group_labels_info):
-            items = _group_labels_info[grp_idx]
-            # Sort by x so we process left-to-right within the group
-            items.sort(key=lambda t: t[0])
-            adjusted_ys = []
-            for k, (x, y_top, text) in enumerate(items):
-                adj_y = y_top
-                if k > 0 and adj_y - adjusted_ys[k - 1] < min_gap:
-                    adj_y = adjusted_ys[k - 1] + min_gap
-                adjusted_ys.append(adj_y)
+            for x, y_top, text in _group_labels_info[grp_idx]:
                 ax.text(
-                    x, adj_y, text,
+                    x, y_top, text,
                     ha='center', va='bottom', fontsize=9, fontweight='bold',
                 )
-                # Draw a subtle connector line if the label was pushed up
-                if adj_y - y_top > min_gap * 0.3:
-                    ax.plot(
-                        [x, x], [y_top, adj_y],
-                        color='grey', linewidth=0.6, alpha=0.5, zorder=2,
-                    )
 
     if horizontal:
         ax.set_yticks(positions)
@@ -435,7 +416,8 @@ def grouped_bar_chart(
         ax.set_xticklabels(group_labels, fontsize=11)
         ax.set_ylabel(ylabel, fontsize=13)
         top = ylim_max if ylim_max else max(y_max * 1.25, 10) if _group_labels_info else max(scores.max() * 1.25, 10)
-        ax.set_ylim(0, top)
+        bottom = ylim_min if ylim_min is not None else 0
+        ax.set_ylim(bottom, top)
 
     ax.set_title(title, fontsize=15, fontweight='bold')
     ax.legend(fontsize=10, framealpha=0.9,
