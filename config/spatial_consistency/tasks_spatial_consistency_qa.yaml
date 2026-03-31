@@ -3,15 +3,14 @@ defaults:
   mode: qa
   benchmark: spatial_consistency
   # 图片根目录，建议使用相对路径 + CLI 的 --data-root 控制
-  image_root: /interleaved-co3d
+  image_root: /root/ybq/Spatial-Consistency-Bench
 
 tasks:
   - name: camera_pose_qa
     benchmark: spatial_consistency
     # Spatial-Consistency 适配器优先使用 test_files / file_root
     test_files:
-      - data/spatial_consistency/jsonl/camera_pose_test_1.jsonl
-      - data/spatial_consistency/jsonl/camera_pose_test_2.jsonl
+      - data/spatial_consistency/camera_pose/minibatch.jsonl
     # 若某个 task 图片根目录不同，可在这里覆盖
     # image_root: data/spatial_consistency/images
     eval_type: choice
@@ -21,7 +20,7 @@ tasks:
   - name: view_synthesis_qa
     benchmark: spatial_consistency
     test_files:
-      - data/spatial_consistency/jsonl/view_synthesis_test_1.jsonl
+      - data/spatial_consistency/view_synthesis/minibatch.jsonl
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -29,7 +28,7 @@ tasks:
   - name: point_matching_qa
     benchmark: spatial_consistency
     test_files:
-      - data/spatial_consistency/jsonl/point_matching_test_1.jsonl
+      - data/spatial_consistency/point_matching/minibatch.jsonl
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -37,7 +36,7 @@ tasks:
   - name: depth_estimation_qa
     benchmark: spatial_consistency
     test_files:
-      - data/spatial_consistency/jsonl/depth_estimation_test_1.jsonl
+      - data/spatial_consistency/depth_estimation/minibatch.jsonl
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -45,9 +44,7 @@ tasks:
   - name: identity_matching_qa
     benchmark: spatial_consistency
     test_files:
-      - data/spatial_consistency/jsonl/identity_matching_test_1.jsonl
-      - data/spatial_consistency/jsonl/identity_matching_test_2.jsonl
-      - data/spatial_consistency/jsonl/identity_matching_test_3.jsonl
+      - data/spatial_consistency/identity_matching/minibatch.jsonl
     eval_type: choice
     question_field: question
     gt_field: gt_answer
