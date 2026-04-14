@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import shutil
 from multiprocessing import get_context
 from typing import Any, Dict, List, Optional
 
@@ -491,7 +492,161 @@ def bagel_engine(
                 for line in fin:
                     fout.write(line)
 
-    # 分片文件保留在 .bagel_shards 中，方便排查问题，如需可后续清理
+    shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 register_engine("bagel", bagel_engine)
+
+
+def joyai_engine(
+    *,
+    model_config: Dict[str, Any],
+    input_jsonl: str,
+    output_jsonl: str,
+    image_root: Optional[str],
+    mode: str,
+    extra_args: Optional[Dict[str, Any]] = None,
+) -> None:
+    """基于 JoyAI-Image Understanding (Qwen3VL) 的推理引擎实现。
+
+    要求 model_config 至少包含：
+    - "model_obj": 已加载的 Qwen3VLForConditionalGeneration 实例
+    - "processor": 对应的 AutoProcessor 实例
+    - "device": torch.device
+    可选：
+    - "max_new_tokens"、"temperature"、"top_p"、"top_k" 等推理超参
+    - "_model_cfg": 完整 YAML 配置，用于读取 system_prompts 等
+
+    仅支持 qa / text_cot 模式，interleaved_cot 会报错（与 vllm_engine 一致）。
+    """
+    # 延迟导入 torch，避免主进程在未使用 joyai 时加载
+    import torch  # noqa: WPS433
+
+    if extra_args is None:
+        extra_args = {}
+
+    cfg = model_config.get("_model_cfg", {})
+    inf_cfg = cfg.get("inference", {})
+    prompts_cfg = cfg.get("system_prompts", {})
+
+    model = model_config["model_obj"]
+    processor = model_config["processor"]
+    device = model_config["device"]
+
+    max_new_tokens = int(model_config.get("max_new_tokens", inf_cfg.get("max_new_tokens", 2048)))
+    temperature = float(model_config.get("temperature", inf_cfg.get("temperature", 0.0)))
+    top_p = float(model_config.get("top_p", inf_cfg.get("top_p", 0.8)))
+    top_k = int(model_config.get("top_k", inf_cfg.get("top_k", 50)))
+
+    question_field = extra_args.get("question_field", "question")
+
+    if mode == "interleaved_cot":
+        raise ValueError(
+            "JoyAI 引擎不支持 interleaved_cot 模式。"
+            "该模式仅 Bagel 引擎支持，请改用 --engine bagel。"
+        )
+
+    if mode == "text_cot":
+        system_prompt = prompts_cfg.get("text_cot", THINKING_SYSTEM_PROMPT)
+    else:
+        system_prompt = prompts_cfg.get("qa", RAW_QA_SYSTEM_PROMPT)
+
+    ensure_dir(os.path.dirname(output_jsonl))
+    writer = open(output_jsonl, "w", encoding="utf-8")
+
+    def count_lines_fast(path: str) -> int:
+        with open(path, "rb") as f:
+            return sum(1 for _ in f)
+
+    total_samples = count_lines_fast(input_jsonl)
+    samples_bar = tqdm(
+        total=total_samples,
+        desc=f"Samples {os.path.basename(input_jsonl)}",
+        position=0,
+        leave=True,
+    )
+
+    try:
+        for item in load_jsonl(input_jsonl):
+            samples_bar.update(1)
+
+            img_rel = collect_images_from_item(item)
+            img_paths = resolve_paths(img_rel, image_root)
+            imgs = [load_image_safe(p) for p in img_paths]
+            imgs = [im for im in imgs if im is not None]
+            if not imgs:
+                continue
+
+            q_text = item.get(question_field, "")
+
+            # CrossPoint：追加坐标格式说明，与 vllm_engine 保持行为一致
+            benchmark_name = extra_args.get("benchmark")
+            if benchmark_name == "crosspoint":
+                item_type = item.get("type", "")
+                if item_type in ["Fine-grained Grounding", "Correspondence-Pointing"]:
+                    suffix = " Output the point coordinates in JSON format."
+                    coord_format = (
+                        extra_args.get("coord_format")
+                        or extra_args.get("coordinate_format")
+                        or "absolute"
+                    )
+                    if coord_format == "relative_1000":
+                        suffix += " Use coordinates normalized to the range [0, 1000] (x, y)."
+                    elif coord_format == "relative_1":
+                        suffix += " Use coordinates normalized to the range [0, 1] (x, y)."
+                    else:
+                        suffix += " Use absolute pixel coordinates (x, y) on the image."
+                    q_text = q_text + suffix
+
+            # Qwen3VL processor 要求 user.content 内嵌真实 PIL 图像
+            image_content = [{"type": "image", "image": img} for img in imgs]
+            user_text = f"\n[Question]\n{q_text}"
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": image_content + [{"type": "text", "text": user_text}],
+                },
+            ]
+
+            text_input = processor.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            inputs = processor(
+                text=[text_input],
+                images=imgs,
+                padding=True,
+                return_tensors="pt",
+            ).to(device)
+
+            gen_kwargs: Dict[str, Any] = {"max_new_tokens": max_new_tokens}
+            if temperature == 0:
+                gen_kwargs["do_sample"] = False
+            else:
+                gen_kwargs["do_sample"] = True
+                gen_kwargs["temperature"] = temperature
+                gen_kwargs["top_p"] = top_p
+                gen_kwargs["top_k"] = top_k
+
+            with torch.no_grad():
+                output_ids = model.generate(**inputs, **gen_kwargs)
+
+            generated_ids = output_ids[:, inputs["input_ids"].shape[1]:]
+            ans = processor.batch_decode(
+                generated_ids,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )[0].strip()
+
+            rec = dict(item)
+            rec["answer"] = ans
+            writer.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            writer.flush()
+    finally:
+        writer.close()
+        samples_bar.close()
+
+
+register_engine("joyai", joyai_engine)

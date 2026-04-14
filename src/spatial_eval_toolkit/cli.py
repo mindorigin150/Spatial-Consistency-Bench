@@ -138,6 +138,73 @@ def _build_model_config(args: argparse.Namespace, model_cfg: Dict[str, Any]) -> 
             "_model_cfg": model_cfg,   # 完整配置透传
         }
 
+    if args.engine == "joyai":
+        # 延迟导入：只有真正选择 joyai 时才加载 torch / transformers
+        import sys
+        import torch
+
+        # 将 JoyAI-Image/src 注入 sys.path，与 inference_und.py 的约定保持一致
+        project_root = os.path.normpath(
+            os.path.join(os.path.dirname(__file__), "..", "..")
+        )
+        joyai_src = os.path.join(project_root, "JoyAI-Image", "src")
+        if os.path.isdir(joyai_src) and joyai_src not in sys.path:
+            sys.path.insert(0, joyai_src)
+
+        from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+
+        init_cfg = model_cfg.get("model_init", {})
+        inf_cfg = model_cfg.get("inference", {})
+
+        ckpt_root = os.path.expanduser(model_name)
+        text_encoder_path = os.path.join(ckpt_root, "JoyAI-Image-Und")
+        if not os.path.isdir(text_encoder_path):
+            raise FileNotFoundError(
+                f"JoyAI checkpoint 目录缺少 JoyAI-Image-Und/ 子目录: {ckpt_root}"
+            )
+
+        dtype_name = str(init_cfg.get("dtype", "bfloat16")).lower()
+        dtype_alias = {
+            "bf16": "bfloat16",
+            "fp16": "float16",
+            "fp32": "float32",
+        }
+        dtype = getattr(torch, dtype_alias.get(dtype_name, dtype_name))
+
+        device_str = init_cfg.get("device", "cuda:0")
+        device = torch.device(device_str if torch.cuda.is_available() else "cpu")
+        if device.type == "cpu":
+            dtype = torch.float32
+
+        print(f"[JoyAI] Loading MLLM from: {text_encoder_path}")
+        print(f"[JoyAI] Device: {device}, dtype: {dtype}")
+
+        model_obj = Qwen3VLForConditionalGeneration.from_pretrained(
+            text_encoder_path,
+            torch_dtype=dtype,
+            local_files_only=init_cfg.get("local_files_only", True),
+            trust_remote_code=init_cfg.get("trust_remote_code", True),
+        ).to(device).eval()
+
+        processor = AutoProcessor.from_pretrained(
+            text_encoder_path,
+            local_files_only=init_cfg.get("local_files_only", True),
+            trust_remote_code=init_cfg.get("trust_remote_code", True),
+        )
+
+        return {
+            "model_obj": model_obj,
+            "processor": processor,
+            "device": device,
+            "ckpt_root": ckpt_root,
+            "max_new_tokens": inf_cfg.get("max_new_tokens", 2048),
+            "temperature": inf_cfg.get("temperature", 0.0),
+            "top_p": inf_cfg.get("top_p", 0.8),
+            "top_k": inf_cfg.get("top_k", 50),
+            "batch_size": inf_cfg.get("batch_size", 1),
+            "_model_cfg": model_cfg,
+        }
+
     raise ValueError(f"Unknown engine: {args.engine!r}")
 
 
@@ -204,6 +271,13 @@ def _warn_temperature(args: argparse.Namespace, model_cfg: Dict[str, Any], num_r
         if not inf_cfg.get("do_sample", True) or float(inf_cfg.get("text_temperature", 0.3)) == 0.0:
             print(
                 "[Warning] num_runs>1 but do_sample=False/temperature=0 — "
+                "all runs may produce identical results."
+            )
+    elif args.engine == "joyai":
+        inf_cfg = model_cfg.get("inference", {})
+        if float(inf_cfg.get("temperature", 0.0)) == 0.0:
+            print(
+                "[Warning] num_runs>1 but temperature=0.0 — "
                 "all runs may produce identical results."
             )
 
@@ -466,7 +540,7 @@ def main() -> None:
         "--engine",
         type=str,
         default="bagel",
-        choices=["vllm", "bagel"],
+        choices=["vllm", "bagel", "joyai"],
         help="推理引擎类型（默认 bagel）",
     )
     ap.add_argument(
