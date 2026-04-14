@@ -1,0 +1,15 @@
+defaults:
+  mode: qa
+  benchmark: mmbench
+  # 图片路径以仓库根为基准（JSONL 中的 image 字段为相对仓库根的路径）
+  image_root: /scratch/by2593/Spatial-Consistency-Bench
+
+tasks:
+  - name: mmbench_dev_en
+    benchmark: mmbench
+    # 由 scripts/download_mmbench.py --split dev --lang en 生成
+    input_path: data/mmbench/mmbench_dev_en.jsonl
+    image_root: /scratch/by2593/Spatial-Consistency-Bench
+    eval_type: choice
+    question_field: question
+    gt_field: gt_answer

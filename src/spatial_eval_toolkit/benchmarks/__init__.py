@@ -49,5 +49,6 @@ from . import spatial_consistency as _spatial_consistency  # noqa: F401,E402
 from . import mindcube as _mindcube  # noqa: F401,E402
 from . import mmsi_bench as _mmsi_bench  # noqa: F401,E402
 from . import crosspoint as _crosspoint  # noqa: F401,E402
+from . import mmbench as _mmbench  # noqa: F401,E402
 
 __all__ = ["BenchmarkAdapter", "ADAPTERS", "register_adapter", "get_adapter"]
