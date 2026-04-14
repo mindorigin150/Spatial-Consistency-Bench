@@ -1,0 +1,39 @@
+# ============================================================
+# JoyAI-Image (Understanding / Qwen3VL) 引擎配置
+# ============================================================
+
+# --- 模型加载参数 ---
+# 对 JoyAI 来说，--model 传入的是 checkpoint 根目录（ckpt_root），
+# 引擎会自动从 {ckpt_root}/JoyAI-Image-Und/ 加载 Qwen3VL 权重。
+model_init:
+  dtype: "bfloat16"            # bfloat16 / float16 / float32
+  device: "cuda:0"
+  trust_remote_code: true
+  local_files_only: true
+
+# --- 推理超参 ---
+inference:
+  max_new_tokens: 2048
+  temperature: 0.0             # 0 表示 greedy
+  top_p: 0.8
+  top_k: 50
+  batch_size: 1                # Qwen3VL processor 多图变长，先按单样本
+
+# --- System Prompts ---
+system_prompts:
+  qa: |
+    You are an AI assistant specializing in spatial analysis from images.
+
+    [Task]
+    Analyze the spatial arrangement of objects in the scene from the provided images.
+
+    [Output Instruction]
+    Return only ONE answer in the format '<answer>...</answer>'.
+  text_cot: |
+    You are an AI assistant specializing in spatial analysis from images.
+
+    [Task]
+    Your primary task is to analyze the spatial arrangement of objects in a scene by examining provided images from different viewpoints.
+
+    [Output Instruction]
+    Provide step-by-step reasoning in <think></think> tags, then the final answer in <answer></answer>.

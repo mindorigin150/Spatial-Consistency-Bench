@@ -3,14 +3,14 @@ defaults:
   mode: qa
   benchmark: spatial_consistency
   # 图片根目录 fallback，各 task 可覆盖
-  image_root: /root/ybq/Spatial-Consistency-Bench
+  image_root: /scratch/by2593/Spatial-Consistency-Bench
 
 tasks:
   - name: camera_pose_qa
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/camera_pose/minibatch.jsonl
-    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/camera_pose
+    image_root: /scratch/by2593/Spatial-Consistency-Bench/data/spatial_consistency/camera_pose
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -19,7 +19,7 @@ tasks:
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/view_synthesis/minibatch.jsonl
-    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/view_synthesis
+    image_root: /scratch/by2593/Spatial-Consistency-Bench/data/spatial_consistency/view_synthesis
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -28,7 +28,7 @@ tasks:
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/point_matching/minibatch.jsonl
-    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/point_matching
+    image_root: /scratch/by2593/Spatial-Consistency-Bench/data/spatial_consistency/point_matching
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -37,7 +37,7 @@ tasks:
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/depth_estimation/minibatch.jsonl
-    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/depth_estimation
+    image_root: /scratch/by2593/Spatial-Consistency-Bench/data/spatial_consistency/depth_estimation
     eval_type: choice
     question_field: question
     gt_field: gt_answer
@@ -46,7 +46,7 @@ tasks:
     benchmark: spatial_consistency
     test_files:
       - data/spatial_consistency/identity_matching/minibatch.jsonl
-    image_root: /root/ybq/Spatial-Consistency-Bench/data/spatial_consistency/identity_matching
+    image_root: /scratch/by2593/Spatial-Consistency-Bench/data/spatial_consistency/identity_matching
     eval_type: choice
     question_field: question
     gt_field: gt_answer

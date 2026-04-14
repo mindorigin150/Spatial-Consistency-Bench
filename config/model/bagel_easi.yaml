@@ -74,4 +74,4 @@ system_prompts:
 
 # --- 数据并行 ---
 data_parallel:
-  num_workers: 1
+  num_workers: 7

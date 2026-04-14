@@ -1,13 +1,13 @@
 defaults:
   mode: qa
   benchmark: crosspoint
-  image_root: /root/ybq/Spatial-Consistency-Bench/CrossPoint/data/image
+  image_root: /scratch/by2593/Spatial-Consistency-Bench/CrossPoint/data/image
 
 tasks:
   - name: crosspoint_relative_1_qa
     benchmark: crosspoint
     # CrossPoint 适配器读取 input_path / input_paths
-    input_path: /root/ybq/Spatial-Consistency-Bench/data/crosspoint/CrossPoint-Bench.jsonl
+    input_path: /scratch/by2593/Spatial-Consistency-Bench/data/crosspoint/CrossPoint-Bench.jsonl
     eval_type: coordinate_and_choice
     question_field: question
     gt_field: gt_answer
