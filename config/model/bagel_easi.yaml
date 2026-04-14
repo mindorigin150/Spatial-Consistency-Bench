@@ -75,3 +75,12 @@ system_prompts:
 # --- 数据并行 ---
 data_parallel:
   num_workers: 7
+  # 每张 GPU 上跑多少个独立推理 worker 进程。
+  # - 1（默认）：行为与以往一致。
+  # - 2~3：利用 H200 上闲置的 SM 和显存（Bagel bf16 单副本 ~27 GB），
+  #   吞吐可再提升 1.5~2×。**必须配合 CUDA MPS**，否则 kernel 会被驱动
+  #   time-slice，收益有限甚至为负。启动脚本里先执行：
+  #     nvidia-cuda-mps-control -d
+  #   结束时：
+  #     echo quit | nvidia-cuda-mps-control
+  workers_per_gpu: 3

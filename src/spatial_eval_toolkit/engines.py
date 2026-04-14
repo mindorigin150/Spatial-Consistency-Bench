@@ -107,15 +107,30 @@ def _shard_jsonl(input_path: str, num_shards: int, tmp_dir: str) -> List[str]:
 
 
 def _bagel_worker(args: Dict[str, Any], cuda_devices: Optional[str]) -> None:
-    """子进程入口：在独立进程中运行一次 Bagel 推理。"""
+    """单 worker / 静态分片模式的子进程入口（保留以兼容旧调用路径）。"""
     if cuda_devices is not None:
-        # 在用户视角下显示物理 GPU 分配情况（在设置 CUDA_VISIBLE_DEVICES 之前打印）
         print(f"[Bagel worker] Assigned physical GPU(s): {cuda_devices}")
         os.environ["CUDA_VISIBLE_DEVICES"] = cuda_devices
-    # 延迟导入，避免在主进程中过早初始化 GPU 相关状态
     from infer import run_bagel_inference
 
     run_bagel_inference(**args)
+
+
+def _bagel_queue_worker(
+    worker_kwargs: Dict[str, Any],
+    cuda_devices: Optional[str],
+    task_q,
+    result_q,
+) -> None:
+    """动态负载均衡模式的子进程入口：一次 setup，循环从 task_q 拉任务。"""
+    if cuda_devices is not None:
+        print(f"[Bagel worker] Assigned physical GPU(s): {cuda_devices}")
+        os.environ["CUDA_VISIBLE_DEVICES"] = cuda_devices
+    import argparse
+    from infer import run_bagel_worker_loop
+
+    ns = argparse.Namespace(**worker_kwargs)
+    run_bagel_worker_loop(ns, task_q, result_q)
 
 
 def run_inference(
@@ -411,21 +426,28 @@ def bagel_engine(
     if mode not in ("qa", "text_cot", "interleaved_cot"):
         raise ValueError(f"Unsupported mode: {mode}")
 
-    # 数据并行：num_workers>1 时按 JSONL 分片，多进程并发推理
+    # 数据并行：
+    # - num_workers：占用的可见 GPU 数量上限
+    # - workers_per_gpu：每张 GPU 上跑几个独立推理进程（≥2 时建议启用 CUDA MPS，
+    #   否则驱动会对多进程 kernel 做 time-slice，吞吐收益有限）
     num_workers = int(dp_cfg.get("num_workers", model_config.get("num_workers", 1)))
+    workers_per_gpu = int(dp_cfg.get("workers_per_gpu", model_config.get("workers_per_gpu", 1)))
+    if workers_per_gpu < 1:
+        workers_per_gpu = 1
 
     # 当前仅在单 worker 模式下支持基于 JSONL 行数的断点续跑。
     # 若用户同时指定了 resume_from>0 且 num_workers>1，则回退到单 worker，
     # 避免在分片模式下错误地在每个 shard 内重复跳过样本。
-    if resume_from > 0 and num_workers > 1:
+    if resume_from > 0 and (num_workers > 1 or workers_per_gpu > 1):
         print(
-            "[Bagel] 检测到 num_workers>1 且启用了断点续跑，"
+            "[Bagel] 检测到多进程并行（num_workers>1 或 workers_per_gpu>1）且启用了断点续跑，"
             "当前版本仅在单 worker 模式下支持 resume，"
-            "将自动回退到 num_workers=1。"
+            "将自动回退到 num_workers=1, workers_per_gpu=1。"
         )
         num_workers = 1
+        workers_per_gpu = 1
 
-    if num_workers <= 1:
+    if num_workers <= 1 and workers_per_gpu <= 1:
         # 单进程路径，直接调用
         # 默认在评测工具中关闭逐样本详细日志，可通过 verbose=True 打开
         kwargs.setdefault("verbose", False)
@@ -445,54 +467,108 @@ def bagel_engine(
     if num_workers > max_workers:
         num_workers = max_workers
 
-    # 每个 worker 只使用单卡；具体分片由 CUDA_VISIBLE_DEVICES 控制
+    # 每个 worker 只使用单卡；具体分配由 CUDA_VISIBLE_DEVICES 控制
     kwargs["num_gpus"] = 1
     kwargs.setdefault("verbose", False)
 
-    tmp_dir = os.path.join(os.path.dirname(output_jsonl) or ".", ".bagel_shards")
-    ensure_dir(tmp_dir)
-    shard_inputs = _shard_jsonl(input_jsonl, num_workers, tmp_dir)
+    # 为 worker 侧的 Namespace 补齐 run_bagel_worker_loop 需要的默认字段，
+    # 这些字段原本由 run_bagel_inference 的签名默认值提供，动态调度下
+    # 直接构造 Namespace 所以需要显式设默认。
+    worker_kwargs_base: Dict[str, Any] = dict(kwargs)
+    worker_kwargs_base.setdefault("base_model_path", None)
+    worker_kwargs_base.setdefault("benchmark", None)
+    worker_kwargs_base.setdefault("coord_format", None)
+    worker_kwargs_base.setdefault("question_field", None)
+    worker_kwargs_base.setdefault("output_dir", "inference_outputs")
+    worker_kwargs_base.setdefault("max_cot_iterations", 10)
+    worker_kwargs_base.setdefault("save_cot_artifacts", False)
+    # 动态调度模式下 worker 不从 input_file 读、也不写 output_file（由主进程统一写）
+    worker_kwargs_base["resume_from"] = 0
+    worker_kwargs_base["quiet"] = not worker_kwargs_base.get("verbose", False)
+
+    # 实际起的 worker 进程总数 = 每张卡可见 GPU × 每卡并发 worker 数
+    total_procs = num_workers * workers_per_gpu
+    if workers_per_gpu > 1:
+        print(
+            f"[Bagel] 多卡多 worker：{num_workers} GPU × {workers_per_gpu} workers/GPU "
+            f"= {total_procs} 进程。若未启用 CUDA MPS，多进程 kernel 会被驱动 time-slice，"
+            f"建议在启动脚本中先运行 `nvidia-cuda-mps-control -d`。"
+        )
 
     ctx = get_context("spawn")
+    task_q = ctx.Queue(maxsize=total_procs * 8)
+    result_q = ctx.Queue()
+
     procs = []
-    shard_outputs: List[str] = []
+    global_idx = 0
+    for gpu_slot in range(num_workers):
+        gpu_id = visible_gpus[gpu_slot % len(visible_gpus)]
+        for sub in range(workers_per_gpu):
+            per_worker = dict(worker_kwargs_base)
+            if per_worker.get("mode", "qa") == "interleaved_cot":
+                base_output_dir = per_worker.get("output_dir", "inference_outputs")
+                # 用全局 worker idx 做子目录命名，保证每卡多 worker 时不撞目录
+                per_worker["output_dir"] = os.path.join(
+                    base_output_dir, f"worker_{global_idx:02d}"
+                )
+            p = ctx.Process(
+                target=_bagel_queue_worker,
+                args=(per_worker, gpu_id, task_q, result_q),
+            )
+            p.start()
+            procs.append(p)
+            global_idx += 1
 
-    # 为每个 shard 分配一个 GPU，如果 shard 数量少于 GPU，则只使用前 num_workers 张
-    for idx, shard_in in enumerate(shard_inputs):
-        shard_out = os.path.join(tmp_dir, f"shard_{idx:02d}_out.jsonl")
-        shard_outputs.append(shard_out)
+    # 加载所有样本到主进程内存，由生产线程按序入队
+    samples = list(load_jsonl(input_jsonl))
+    total = len(samples)
 
-        worker_args = dict(kwargs)
-        worker_args["input_file"] = shard_in
-        worker_args["output_file"] = shard_out
+    def _producer():
+        for i, s in enumerate(samples):
+            task_q.put((i, s))
+        for _ in range(total_procs):
+            task_q.put(None)
 
-        # 如果启用了 CoT 推理，为每个 worker 使用独立的 output_dir，防止文件夹命名冲突
-        if worker_args.get("mode", "qa") == "interleaved_cot":
-            base_output_dir = worker_args.get("output_dir", "inference_outputs")
-            worker_args["output_dir"] = os.path.join(base_output_dir, f"shard_{idx:02d}")
+    import threading
+    prod_thread = threading.Thread(target=_producer, daemon=True)
+    prod_thread.start()
 
-        gpu_id = visible_gpus[idx % len(visible_gpus)]
-        p = ctx.Process(target=_bagel_worker, args=(worker_args, gpu_id))
-        p.start()
-        procs.append(p)
+    # 消费端：滑动窗口有序写入（保持与输入行序一致）
+    ensure_dir(os.path.dirname(output_jsonl))
+    pending: Dict[int, Dict[str, Any]] = {}
+    next_idx = 0
+    done = 0
+    success_count = 0
+    try:
+        with open(output_jsonl, "w", encoding="utf-8") as fout, \
+             tqdm(total=total, desc="Bagel (queue)") as bar:
+            while done < total:
+                idx, record, err = result_q.get()
+                done += 1
+                bar.update(1)
+                if err is not None:
+                    # 任一 worker 报错 → 立刻终止 worker 池并向上抛
+                    for p in procs:
+                        if p.is_alive():
+                            p.terminate()
+                    raise RuntimeError(f"Bagel worker error on sample {idx}: {err}")
+                if record.get("success"):
+                    success_count += 1
+                pending[idx] = record
+                while next_idx in pending:
+                    fout.write(json.dumps(pending.pop(next_idx), ensure_ascii=False) + "\n")
+                    fout.flush()
+                    next_idx += 1
+    finally:
+        prod_thread.join(timeout=5)
+        for p in procs:
+            p.join(timeout=10)
 
-    # 等待所有子进程结束
     for p in procs:
-        p.join()
-        if p.exitcode != 0:
+        if p.exitcode not in (0, None):
             raise RuntimeError(f"Bagel worker process exited with code {p.exitcode}")
 
-    # 合并各分片输出为最终 JSONL
-    ensure_dir(os.path.dirname(output_jsonl))
-    with open(output_jsonl, "w", encoding="utf-8") as fout:
-        for shard_out in shard_outputs:
-            if not os.path.exists(shard_out):
-                continue
-            with open(shard_out, "r", encoding="utf-8") as fin:
-                for line in fin:
-                    fout.write(line)
-
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    print(f"\n[Bagel] Queue-based inference done: {success_count}/{total} success")
 
 
 register_engine("bagel", bagel_engine)

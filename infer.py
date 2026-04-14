@@ -10,6 +10,8 @@ import os
 import sys
 import json
 import argparse
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional
 from tqdm import tqdm
 import re
@@ -18,7 +20,32 @@ from PIL import Image
 import torch
 from accelerate import infer_auto_device_map, load_checkpoint_and_dispatch, init_empty_weights
 
-from spatial_eval_toolkit.utils import guess_letter_from_pred, parse_options_from_question
+from spatial_eval_toolkit.utils import (
+    guess_letter_from_pred,
+    parse_options_from_question,
+    load_image_safe,
+)
+
+
+# 共享 I/O 线程池，供 load_images 的并发读取和 process_sample_cot 的异步 save 共用。
+# 懒初始化避免仅 import infer.py（如 CLI 解析）时也启动线程。
+_IO_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+def _get_io_executor() -> ThreadPoolExecutor:
+    global _IO_EXECUTOR
+    if _IO_EXECUTOR is None:
+        _IO_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bagel-io")
+        atexit.register(_shutdown_io_executor)
+    return _IO_EXECUTOR
+
+
+def _shutdown_io_executor() -> None:
+    """显式收尾：worker 正常退出或被信号中断时，等待所有 pending save 落盘。"""
+    global _IO_EXECUTOR
+    if _IO_EXECUTOR is not None:
+        _IO_EXECUTOR.shutdown(wait=True)
+        _IO_EXECUTOR = None
 
 
 # -----------------------------------------------------------------------------
@@ -357,18 +384,19 @@ def setup_model(args, arch_config: Optional[Dict[str, Any]] = None):
     return model, vae_model, tokenizer, vae_transform, vit_transform, new_token_ids
 
 
-def load_images(image_paths: List[str], image_base_dir: str) -> List[Image.Image]:
-    """Load multiple images from paths"""
-    images = []
-    for img_path in image_paths:
-        full_path = os.path.join(image_base_dir, img_path)
-        try:
-            img = Image.open(full_path).convert('RGB')
-            images.append(img)
-        except Exception as e:
-            print(f"Warning: Failed to load image {full_path}: {e}")
-            return None
-    return images
+def load_images(image_paths: List[str], image_base_dir: str) -> Optional[List[Image.Image]]:
+    """Load multiple images concurrently while preserving order; None on any failure."""
+    if not image_paths:
+        return []
+
+    full_paths = [os.path.join(image_base_dir, p) for p in image_paths]
+
+    if len(full_paths) == 1:
+        img = load_image_safe(full_paths[0])
+        return None if img is None else [img]
+
+    images = list(_get_io_executor().map(load_image_safe, full_paths))
+    return None if any(img is None for img in images) else images
 
 def load_question(sample: Dict[str, Any], question_field: str | None = None) -> str:
     """
@@ -624,6 +652,8 @@ def process_sample_cot(
         images_folder = os.path.join(sample_output_dir, "images")
         os.makedirs(images_folder, exist_ok=True)
 
+    save_futures: List = []
+
     try:
         # Load and save input images
         images = None
@@ -637,7 +667,7 @@ def process_sample_cot(
             if save_artifacts and images_folder is not None:
                 for i, img in enumerate(images):
                     input_img_path = os.path.join(images_folder, f"input_image_{i+1}.png")
-                    img.save(input_img_path)
+                    save_futures.append(_get_io_executor().submit(img.save, input_img_path))
                     result['input_images'].append(f"images/input_image_{i+1}.png")
 
         # Prepare initial input
@@ -704,7 +734,7 @@ def process_sample_cot(
                 if save_artifacts and images_folder is not None:
                     image_filename = f'reasoning_image_{iteration + 1}.png'
                     image_path = os.path.join(images_folder, image_filename)
-                    image_output.save(image_path)
+                    save_futures.append(_get_io_executor().submit(image_output.save, image_path))
 
                     relative_image_path = f"images/{image_filename}"
                     reasoning_images.append(image_output)
@@ -731,6 +761,13 @@ def process_sample_cot(
             result['full_output'] = '\n\n'.join(reasoning_text)
         metadata_path = None
         if save_artifacts and sample_output_dir is not None:
+            # metadata 引用 save_futures 写出的文件，必须先 join 再写 JSON
+            for fut in save_futures:
+                try:
+                    fut.result()
+                except Exception as e:
+                    print(f"Warning: async image.save failed for sample {sample_id}: {e}")
+
             # Save metadata JSON alongside images
             metadata = {
                 'id': sample_id,
@@ -856,18 +893,17 @@ def _augment_crosspoint_question(
     return question + suffix
 
 
-def _run_bagel_with_args(args) -> None:
-    verbose = getattr(args, "verbose", not getattr(args, "quiet", False))
+def _bagel_setup_inference_context(args):
+    """加载模型 + 初始化 inferencer / inference_hyper / system_prompt。
 
-    # 读取 YAML 配置（如果通过 model_yaml_config 传入）
+    抽出来是为了让单 worker 路径（_run_bagel_with_args）和多 worker 动态调度
+    路径（run_bagel_worker_loop）共用同一套初始化逻辑。
+    """
     yaml_cfg = getattr(args, "model_yaml_config", None) or {}
     arch_cfg = yaml_cfg.get("architecture", {})
     inf_cfg = yaml_cfg.get("inference", {})
     prompts_cfg = yaml_cfg.get("system_prompts", {})
 
-    question_field = getattr(args, "question_field", None)
-
-    # Set random seed
     import random
     import numpy as np
 
@@ -877,20 +913,17 @@ def _run_bagel_with_args(args) -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed(args.seed)
         torch.cuda.manual_seed_all(args.seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    # benchmark=True：让 VAE / SigLIP ViT 的 conv 走 cuDNN autotune；推理场景下可接受 ulp 级非决定性
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True
 
-    # Resolve mode early so it can be used throughout this function
     mode = getattr(args, "mode", "qa")
 
-    # Create output directory only when CoT artifacts are requested
     if mode == "interleaved_cot" and getattr(args, "save_cot_artifacts", False):
         os.makedirs(args.output_dir, exist_ok=True)
 
-    # Setup model (pass architecture config from YAML)
     model, vae_model, tokenizer, vae_transform, vit_transform, new_token_ids = setup_model(args, arch_config=arch_cfg)
 
-    # Create inferencer
     inferencer = InterleaveInferencer(
         model=model,
         vae_model=vae_model,
@@ -900,7 +933,6 @@ def _run_bagel_with_args(args) -> None:
         new_token_ids=new_token_ids,
     )
 
-    # Inference hyperparameters (cfg_interval from YAML, rest from args)
     inference_hyper = dict(
         do_sample=args.do_sample,
         text_temperature=args.text_temperature,
@@ -914,8 +946,119 @@ def _run_bagel_with_args(args) -> None:
         max_think_token_n=args.max_think_token_n,
     )
 
-    # System prompt: 从 YAML 读，fallback 到硬编码默认值
     system_prompt = prompts_cfg.get(mode, _DEFAULT_SYSTEM_PROMPTS.get(mode, _DEFAULT_SYSTEM_PROMPTS["qa"]))
+
+    return {
+        "mode": mode,
+        "inferencer": inferencer,
+        "inference_hyper": inference_hyper,
+        "system_prompt": system_prompt,
+        "inf_cfg": inf_cfg,
+        "question_field": getattr(args, "question_field", None),
+    }
+
+
+def _bagel_process_and_build_output(sample, ctx, args):
+    """对单个样本做（可能的）CrossPoint question 改写 → 推理 → 组装 output_result。
+
+    返回 (output_result, result_dict)：
+    - output_result: 要写入 JSONL 的最终记录
+    - result_dict: process_sample_* 的完整返回（含 success/answer/gt_answer 等，供调用方做统计）
+    """
+    mode = ctx["mode"]
+    inferencer = ctx["inferencer"]
+    inference_hyper = ctx["inference_hyper"]
+    system_prompt = ctx["system_prompt"]
+    inf_cfg = ctx["inf_cfg"]
+    question_field = ctx["question_field"]
+
+    benchmark = getattr(args, "benchmark", None)
+    coord_format = getattr(args, "coord_format", None)
+    if benchmark == "crosspoint":
+        orig_q = sample.get("question", sample.get("input_prompt", ""))
+        sample = dict(sample)
+        sample["question"] = _augment_crosspoint_question(
+            orig_q, sample, benchmark, coord_format
+        )
+
+    if mode == "interleaved_cot":
+        result = process_sample_cot(
+            sample=sample,
+            inferencer=inferencer,
+            image_base_dir=args.image_base_dir,
+            output_dir=args.output_dir,
+            inference_hyper=inference_hyper,
+            system_prompt=system_prompt,
+            max_iterations=args.max_cot_iterations,
+            save_artifacts=getattr(args, "save_cot_artifacts", False),
+            question_field=question_field,
+        )
+    else:
+        result = process_sample_simple(
+            sample=sample,
+            inferencer=inferencer,
+            image_base_dir=args.image_base_dir,
+            inference_hyper=inference_hyper,
+            system_prompt=system_prompt,
+            image_first=inf_cfg.get("image_first", False),
+            question_field=question_field,
+        )
+
+    # 以输入 sample 为基底，透传所有原始字段（mmbench_index / circular_group /
+    # l2_category / source 等 benchmark 专属字段），再用推理结果覆盖需要更新的键。
+    # 若只保留固定字段白名单，下游 adapter 的分组键会丢失导致评分全零。
+    output_result = dict(sample)
+    output_result.update({
+        'id': result.get('id', sample.get('id')),
+        'question': result.get('question', sample.get('question')),
+        'gt_answer': result.get('gt_answer', sample.get('gt_answer')),
+        'images': result.get('images', sample.get('images')),
+        'type': result.get('type', sample.get('type')),
+        'level': result.get('level', sample.get('level')),
+        'success': result['success'],
+        'error': result['error'],
+        'answer': result['answer'],
+        'full_output': result['full_output'],
+        'num_reasoning_steps': len(result.get('reasoning_steps', [])),
+        'num_generated_images': len(result.get('generated_images', [])),
+        'metadata_path': result.get('metadata_path', None),
+    })
+    return output_result, result
+
+
+def run_bagel_worker_loop(args, task_queue, result_queue) -> None:
+    """多 worker 动态调度模式的子进程主循环。
+
+    一次性 setup 模型，然后循环从 task_queue 取 (idx, sample)，
+    调推理 + 组装 output_result，push 到 result_queue。
+
+    - 以 None 作为 sentinel 结束循环
+    - 捕获异常并以 (idx, None, repr(exc)) 形式回传，交主进程决定是否继续
+    """
+    ctx = _bagel_setup_inference_context(args)
+    try:
+        while True:
+            item = task_queue.get()
+            if item is None:
+                break
+            idx, sample = item
+            try:
+                output_result, _ = _bagel_process_and_build_output(sample, ctx, args)
+                result_queue.put((idx, output_result, None))
+            except Exception as exc:  # noqa: BLE001
+                import traceback
+                tb = traceback.format_exc()
+                result_queue.put((idx, None, f"{repr(exc)}\n{tb}"))
+    finally:
+        # SIGTERM 时 atexit 不保证执行，这里兜底等待所有 pending image.save 落盘
+        _shutdown_io_executor()
+
+
+def _run_bagel_with_args(args) -> None:
+    verbose = getattr(args, "verbose", not getattr(args, "quiet", False))
+
+    ctx = _bagel_setup_inference_context(args)
+    mode = ctx["mode"]
 
     # Load input data
     print(f"Loading input data from: {args.input_file}")
@@ -961,42 +1104,7 @@ def _run_bagel_with_args(args) -> None:
                 print(f"Processing sample {i+1}/{len(samples)}: {sample.get('id', 'unknown')}")
                 print(f"Question: {sample.get('question', '')[:100]}...")
 
-            # 为 CrossPoint 等任务在 question 上追加坐标输出说明（CoT 和非 CoT 都生效）
-            benchmark = getattr(args, "benchmark", None)
-            coord_format = getattr(args, "coord_format", None)
-            if benchmark == "crosspoint":
-                orig_q = sample.get("question", sample.get("input_prompt", ""))
-                sample = dict(sample)
-                sample["question"] = _augment_crosspoint_question(
-                    orig_q, sample, benchmark, coord_format
-                )
-
-            # Choose processing function based on mode
-            # - interleaved_cot: CoT with image generation (process_sample_cot)
-            # - text_cot: pure text CoT, no image generation (process_sample_simple)
-            # - qa: direct QA (process_sample_simple)
-            if mode == "interleaved_cot":
-                result = process_sample_cot(
-                    sample=sample,
-                    inferencer=inferencer,
-                    image_base_dir=args.image_base_dir,
-                    output_dir=args.output_dir,
-                    inference_hyper=inference_hyper,
-                    system_prompt=system_prompt,
-                    max_iterations=args.max_cot_iterations,
-                    save_artifacts=getattr(args, "save_cot_artifacts", False),
-                    question_field=question_field,
-                )
-            else:
-                result = process_sample_simple(
-                    sample=sample,
-                    inferencer=inferencer,
-                    image_base_dir=args.image_base_dir,
-                    inference_hyper=inference_hyper,
-                    system_prompt=system_prompt,
-                    image_first=inf_cfg.get("image_first", False),
-                    question_field=question_field,
-                )
+            output_result, result = _bagel_process_and_build_output(sample, ctx, args)
 
             if result['success']:
                 success_count += 1
@@ -1008,14 +1116,11 @@ def _run_bagel_with_args(args) -> None:
 
                 if has_gt and pred not in (None, ""):
                     evaluated_count += 1
-                    # Normalize gt: strip <answer>...</answer> tags if present
                     gt_normalized = extract_answer(str(gt)) if "<answer>" in str(gt) else str(gt).strip()
-                    # Parse options from question for fuzzy letter matching
                     question_text = result.get('question', '')
                     options_map = parse_options_from_question(question_text)
                     pred_letter = guess_letter_from_pred(str(pred).strip(), options_map)
                     gt_letter = guess_letter_from_pred(gt_normalized, options_map)
-                    # Compare extracted letters; fall back to exact string match
                     if pred_letter and gt_letter:
                         if pred_letter == gt_letter:
                             is_correct = True
@@ -1028,7 +1133,6 @@ def _run_bagel_with_args(args) -> None:
                     status = "✓ Inference OK"
                     if has_gt:
                         status += " | Correct" if is_correct else " | Wrong"
-
                     print(f"{status} - Predicted: {pred}")
                     print(f"  Ground truth: {gt}")
                     if mode == "interleaved_cot":
@@ -1037,25 +1141,6 @@ def _run_bagel_with_args(args) -> None:
             else:
                 if verbose:
                     print(f"✗ Failed - Error: {result['error']}")
-
-            # Write result to file immediately
-            # Remove generated_images and reasoning_steps from JSONL for simplicity
-            output_result = {
-                'id': result['id'],
-                'question': result['question'],
-                # 保留用于下游评估的元信息
-                'type': result.get('type'),
-                'level': result.get('level'),
-                'images': result.get('images'),
-                'gt_answer': result['gt_answer'],
-                'success': result['success'],
-                'error': result['error'],
-                'answer': result['answer'],
-                'full_output': result['full_output'],
-                'num_reasoning_steps': len(result.get('reasoning_steps', [])),
-                'num_generated_images': len(result.get('generated_images', [])),
-                'metadata_path': result.get('metadata_path', None),
-            }
 
             f_out.write(json.dumps(output_result, ensure_ascii=False) + '\n')
             f_out.flush()

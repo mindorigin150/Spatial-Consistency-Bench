@@ -71,3 +71,8 @@ system_prompts:
 # --- 数据并行 ---
 data_parallel:
   num_workers: 1
+  # 每张 GPU 上跑多少个独立推理 worker 进程（1 = 默认行为）。
+  # >1 时必须先启动 CUDA MPS，否则驱动会对 kernel 做 time-slice。
+  #   启动： nvidia-cuda-mps-control -d
+  #   结束： echo quit | nvidia-cuda-mps-control
+  workers_per_gpu: 1
