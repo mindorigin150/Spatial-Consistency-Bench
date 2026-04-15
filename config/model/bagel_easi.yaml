@@ -83,4 +83,4 @@ data_parallel:
   #     nvidia-cuda-mps-control -d
   #   结束时：
   #     echo quit | nvidia-cuda-mps-control
-  workers_per_gpu: 3
+  workers_per_gpu: 2
